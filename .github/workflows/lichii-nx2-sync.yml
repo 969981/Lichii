@@ -109,10 +109,16 @@ jobs:
                       git add -- "$path"
                       echo "Resolved exact reviewed superseded override: $path" >> "$GITHUB_STEP_SUMMARY"
                       ;;
-                    src/core/arm/dynarmic/window_trace.h|src/shader_recompiler/frontend/ampere/lower_to_maxwell.h)
+                    src/core/arm/dynarmic/window_trace.h)
                       git show "$upstream:$path" > "$path"
                       git add -- "$path"
                       echo "Resolved reviewed source conflict: $path" >> "$GITHUB_STEP_SUMMARY"
+                      ;;
+                    src/shader_recompiler/frontend/ampere/lower_to_maxwell.h)
+                      # Keep the downstream MSVC C4456 fix. A clean three-way
+                      # patch preserves it automatically; a conflict requires review.
+                      echo "::error::Upstream shader-lowering changes conflict with the downstream scoped rename; review before syncing."
+                      exit 1
                       ;;
                     *)
                       echo "::error::Unreviewed source conflict: $path"
