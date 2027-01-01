@@ -2330,11 +2330,11 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                     return fail(index, "native extended integer comparison mode");
                 const u32 low_mask = (low & 7) == 7 ? 0U : 1U << low_slot;
                 const u32 combine_mask = combine == 7 ? 0U : 1U << combine_slot;
-                const u32 output_mask = 1U << output_slot;
+                const u32 extended_output_mask = 1U << output_slot;
                 const u32 scratch_mask = 1U << scratch_a | (ordering ? 1U << scratch_b : 0U);
                 const u32 load_mask = low_mask | combine_mask |
-                    (guarded ? output_mask | 1U << guard_slot : 0U);
-                const u32 ex_mask = load_mask | scratch_mask | output_mask;
+                    (guarded ? extended_output_mask | 1U << guard_slot : 0U);
+                const u32 ex_mask = load_mask | scratch_mask | extended_output_mask;
                 const u64 ex_guard = u64{guarded ? (native_predicate & 8) | guard_slot : 7U} << 16;
                 if (opcode == 0x88c)
                     emit(0x0100000000000000ULL | (u64{7} << 16) | 252 | (u64{15} << 12) |
@@ -2363,7 +2363,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                      (u64{compare_slot} << 12) | (u64{7} << 29) |
                      (u64{combine_slot} << 39) | (u64{insn.Bits(90, 1)} << 42) |
                      (u64{combine_op} << 45));
-                emit(0x38e8000000070000ULL | 239 | (u64{239} << 8) | (u64{output_mask} << 20));
+                emit(0x38e8000000070000ULL | 239 | (u64{239} << 8) | (u64{extended_output_mask} << 20));
                 emit(0x38f0000000070000ULL | (u64{253} << 8) | (u64{ex_mask} << 20));
                 break;
             }
