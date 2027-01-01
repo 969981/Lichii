@@ -6,6 +6,9 @@ name: Lichii | Sync upstream nx2 and launch releases
 on:
   schedule:
     - cron: '17 */6 * * *'
+  push:
+    branches: [nx2]
+    paths: ['.github/workflows/lichii-nx2-sync.yml']
   workflow_dispatch:
     inputs:
       force_build:
@@ -84,19 +87,27 @@ jobs:
                 fi
                 for path in "${conflicted[@]}"; do
                   case "$path" in
-                    # The same two upstream-source overrides were reviewed in
-                    # the previous merge-based workflow.
-                    src/lichii/CMakeLists.txt)
-                      # Preserve the fork's reviewed MinGW nxformat DLL linkage
-                      # while taking the renamed upstream target and new sources.
-                      if [[ "$(git rev-parse "$upstream:$path")" != "b6e5b2d576cd75f50e6efc1594d331495d9529c9" ]]; then
-                        echo "::error::Upstream CMake changed; manual review required."
-                        exit 1
-                      fi
+                    # Four reviewed conflicts supersede our prior overrides: upstream
+                    # has moved docs to canonical repositories, and uses a pinned C-ABI
+                    # dynamic DLL loader on MinGW (with ABI checks and post-build copy).
+                    # Accept only exact reviewed 3-way blob tuples, never arbitrary changes.
+                    AGENTS.md|CMakeModules/NxFormat.cmake|docs/Build.md|src/lichii/CMakeLists.txt)
+                      local_blob="$(git rev-parse ":2:$path")"
+                      base_blob="$(git rev-parse ":1:$path")"
+                      upstream_blob="$(git rev-parse "$upstream:$path")"
+                      case "$path:$base_blob:$local_blob:$upstream_blob" in
+                        AGENTS.md:2809e6b5aa37c798fae9302cceb375ec0ee3bacf:3eaa8bff6dc1fb1488959fa607a37d655df85941:be17128bc9d7184368bb4cfa483db3c912a79e0d) ;;
+                        CMakeModules/NxFormat.cmake:3970f8d91cc6d20622489cd142e5ccf3b6e614da:8027ac5c28bf3d81802481fdf9316fc6064a0776:58b5069fcde0329859062527f882c5aab906fdaa) ;;
+                        docs/Build.md:a2c4dea21d818606a65fe4a791cdb3b2d98edd91:0d1332b25e178dbc0c89002ead28e5789be20682:da83993f02a0e3c24b61bc8a9a85e022157482aa) ;;
+                        src/lichii/CMakeLists.txt:b6e5b2d576cd75f50e6efc1594d331495d9529c9:9d484c6eb35600682422f1756a2e4292072d0da4:188684b6f3f68ccfeef118ef650a80ba5b9261d8|src/lichii/CMakeLists.txt:b6e5b2d576cd75f50e6efc1594d331495d9529c9:9d484c6eb35600682422f1756a2e4292072d0da4:a3fdb4833b268ddaf638047fa24a2fe8371c8bc8) ;;
+                        *)
+                          echo "::error::Unreviewed three-way blob tuple for $path; manual review required."
+                          exit 1
+                          ;;
+                      esac
                       git show "$upstream:$path" > "$path"
-                      python3 -c 'from pathlib import Path; import sys; p=Path(sys.argv[1]); s=p.read_text(); old="    target_link_libraries(lichii PRIVATE nxformat::static_nozstd)"; new="    if (MINGW)\n        target_link_libraries(lichii PRIVATE nxformat::nxformat)\n    else()\n        target_link_libraries(lichii PRIVATE nxformat::static_nozstd)\n    endif()"; assert s.count(old) == 1; p.write_text(s.replace(old, new))' "$path"
                       git add -- "$path"
-                      echo "Resolved CMake rename with MinGW DLL linkage: $path" >> "$GITHUB_STEP_SUMMARY"
+                      echo "Resolved exact reviewed superseded override: $path" >> "$GITHUB_STEP_SUMMARY"
                       ;;
                     src/core/arm/dynarmic/window_trace.h|src/shader_recompiler/frontend/ampere/lower_to_maxwell.h)
                       git show "$upstream:$path" > "$path"
