@@ -699,9 +699,21 @@ jobs:
           fi
           tag="build-${GITHUB_RUN_ID}"
           base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
+          # Record both the mirrored source and actual downstream build commit.
+          provenance=""
+          if [[ "$GITHUB_REF_NAME" == "nx2" ]]; then
+            upstream="$(gh api "repos/${GITHUB_REPOSITORY}/contents/.github/lichii-nx2-upstream.sha?ref=${GITHUB_SHA}" --jq .content | base64 -d)"
+            if [[ ! "$upstream" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Invalid mirrored source SHA for provenance."
+              exit 1
+            fi
+            provenance="Mirrored upstream revision: ${upstream}. The actual downstream tree at ${GITHUB_SHA} may carry compatibility fixes, including the scoped MSVC shader-lowering identifier rename. See the downstream commit for the exact build source."
+          fi
 
           cat > notes.md <<EOF
           Automatic build of \`${GITHUB_REF_NAME}\` at ${GITHUB_SHA}.
+
+          ${provenance}
 
           ## Linux
 
