@@ -170,7 +170,7 @@ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_, std::optional<std::size
 
     const auto& packages = nup->GetPackages();
     switch2_program_id = FileSys::ProgramMetadata::ReadSwitch2ProgramId(selected->exefs);
-    if (launch_index == 0 && switch2_program_id == Settings::MarioPartyJamboreeNx2ProgramId) {
+    if (launch_index == std::size_t{0} && switch2_program_id == Settings::MarioPartyJamboreeNx2ProgramId) {
         const bool selected_from_update =
             update_index && selected->package_index == *update_index;
         const bool update_matches = !update_index || selected_from_update ||
