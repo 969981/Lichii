@@ -14,6 +14,14 @@
 #include <thread>
 #include <cstring>
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_X64) || defined(_M_IX86)
+#include <xmmintrin.h>
+#elif defined(_M_ARM64) || defined(_M_ARM)
+#include <intrin.h>
+#endif
+#endif
+
 #include "common/frame_stats.h"
 #include "common/scope_exit.h"
 #include "video_core/nvn/recorder_impl.h"
@@ -739,7 +747,13 @@ void PrefetchLines(const void* data, size_t bytes) {
         return;
     }
     for (size_t offset = 0; offset < bytes; offset += CacheLine) {
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86))
+        _mm_prefetch(static_cast<const char*>(data) + offset, _MM_HINT_T0);
+#elif defined(_MSC_VER) && !defined(__clang__) && (defined(_M_ARM64) || defined(_M_ARM))
+        __prefetch(static_cast<const char*>(data) + offset);
+#else
         __builtin_prefetch(static_cast<const char*>(data) + offset);
+#endif
     }
 }
 
