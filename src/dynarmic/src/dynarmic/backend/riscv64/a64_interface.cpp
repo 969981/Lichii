@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <cstring>
 #include <memory>
 #include <mutex>
 
@@ -240,6 +241,12 @@ void Jit::SetRegisters(const std::array<u64, 31>& value) {
     impl->SetRegisters(value);
 }
 
+void Jit::GetFirstRegisters(std::span<std::uint64_t, 8> out) const {
+    std::memset(out.data(), 0, out.size_bytes());
+}
+
+void Jit::SetFirstRegisters(std::span<const std::uint64_t, 8>) {}
+
 Vector Jit::GetVector(size_t index) const {
     return impl->GetVector(index);
 }
@@ -286,6 +293,10 @@ void Jit::ClearExclusiveState() {
 
 bool Jit::IsExecuting() const {
     return impl->IsExecuting();
+}
+
+std::shared_ptr<SharedCodeCache> MakeSharedCodeCache() {
+    return nullptr;
 }
 
 std::string Jit::Disassemble() const {

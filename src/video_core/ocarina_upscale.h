@@ -16,10 +16,11 @@ enum class OcarinaUpscalePass {
     None,
     /// The 3/4 upscale (1080p to 1440p docked, 810p to 1080p handheld).
     ThreeQuarter,
-    /// The upscale to 2560x1440 from a 16:9 scene up to that size.
-    Pass1440p,
-    /// The same output pass at 1:1, 1920x1080 in handheld with the Max Resolution add-on.
-    FullSize,
+    /// The output pass at 1:1: 2560x1440 docked and 1920x1080 handheld with the Max Resolution
+    /// add-on.
+    OneToOne,
+    /// The upscale from a 16:9 scene the game's dynamic resolution or the DLSS render scale shrank.
+    Scaled,
 };
 
 /// The compute pass whose depth texture is the scene depth the upscaler reprojects.
@@ -33,28 +34,54 @@ constexpr OcarinaUpscalePass FindOcarinaUpscalePass(u64 native_key, u64 shader_h
     case 0x6f9367bd41dc0b58ULL: // shader e40f5efb5480e692
         return ThreeQuarter;
     case 0xda6df3e54c716df2ULL: // shader 6bd913e1f34e83eb
-    case 0xe4cda162ff6009e2ULL: // shader 9302bc0d6d1d9bc1, a scaled scene in the field (#903)
-        return Pass1440p;
+        return OneToOne;
+    case 0xe4cda162ff6009e2ULL: // shader 9302bc0d6d1d9bc1, in the field (#903)
+    case 0xd8efd9f0c95abd80ULL: // shader 03bf0ffc7d2d0bed, handheld (#1866)
+    case 0x6093c9143ba0904dULL: // shader 4fc573c197e2879c, in menus (#903)
+        return Scaled;
     }
-    // No capture of these programs has their native key yet. None of them ran in a v131072
+    // No capture of the other two programs has their native key yet. Neither ran in a v131072
     // session on RADV, handheld with and without Max Resolution, into the Deku Tree.
     switch (shader_hash) {
     case 0xef542df87cacfe9eULL:
         return ThreeQuarter;
-    case 0x4c1ae2fe58f30a97ULL: // a scaled scene in menus (#903)
-        return Pass1440p;
+    case 0x4c1ae2fe58f30a97ULL: // an older hash of 6093c9143ba0904d
+        return Scaled;
     case 0xc033c3ddc9f0897bULL:
-        return FullSize;
+        return OneToOne;
     }
     return None;
 }
 
+/// Whether a pass draws the scene at a size the upscaler takes. The full-size and scaled passes take
+/// any scene up to their target that is 16:9, or has the target's shape: 21:9 with an ultrawide mod
+/// (#1665). full_size_target: a full-size or scaled pass to 2560x1440.
+constexpr bool OcarinaUpscaleSizesMatch(OcarinaUpscalePass pass, bool full_size_target,
+                                        u32 scene_width, u32 scene_height, u32 target_width,
+                                        u32 target_height) {
+    if (full_size_target || pass == OcarinaUpscalePass::Scaled) {
+        const auto has_shape = [&](s64 width, s64 height) {
+            const s64 skew = scene_width * height - scene_height * width;
+            return (skew < 0 ? -skew : skew) <= width * 2;
+        };
+        return scene_width <= target_width && scene_height <= target_height &&
+               (has_shape(16, 9) || has_shape(target_width, target_height));
+    }
+    if (pass == OcarinaUpscalePass::OneToOne) {
+        return target_width == scene_width && target_height == scene_height;
+    }
+    return target_width == scene_width * 4 / 3 && target_height == scene_height * 4 / 3;
+}
+
 /// render_scaled: a DLSS render-scale patch shrank the scene to a size FSR 3.1 takes, so FSR 3.1
 /// reconstructs it when DLSS can't run.
+/// resolution_scaled: the resolution setting is not 1x. The upscaler refuses the rescaled scene on
+/// every frame, and its retries would switch No sharpening off and on.
 constexpr OcarinaUpscaleBackend SelectOcarinaUpscaler(bool fsr_enabled, bool dlss_enabled,
                                                     bool dlss_available, bool render_scaled,
-                                                    std::string_view override) {
-    if (override == "native") {
+                                                    std::string_view override,
+                                                    bool resolution_scaled = false) {
+    if (resolution_scaled || override == "native") {
         return OcarinaUpscaleBackend::Native;
     }
     if (override == "fsr") {

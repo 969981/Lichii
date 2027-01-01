@@ -3,11 +3,13 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 // Eden's Xbyak configuration (its hash maps): every translation unit must see the same one.
@@ -27,6 +29,8 @@ public:
     using Word = std::uint32_t;
     using Result = TuringMacroInterpreter::Result;
 
+    enum class EmitResult { Rejected, Accepted, FifoChanged };
+
     struct State {
         std::array<Word, 24> regs;
         Word carry;
@@ -41,6 +45,7 @@ public:
         Word consumed;
         Word params_size;
         Word fail_pc;
+        Word last_pc;
         std::uint8_t end_next;
         std::uint8_t stopped;
         std::uint8_t cancel_end;
@@ -53,6 +58,21 @@ public:
         bool (*emit)(State*, Word method, Word value);
         Word (*read)(State*, Word address);
         const std::vector<Word>* fifo;
+        const Word* fast_regs;
+        const Word* fast_shadow;
+        const std::uint8_t* fast_skip_mask;
+        const std::uint8_t* fast_read_mask;
+        Word fast_regs_limit;
+        Word control_method;
+    };
+
+    struct FastAccess {
+        const Word* regs{};
+        const Word* shadow{};
+        const std::uint8_t* skip_mask{};
+        const std::uint8_t* read_mask{};
+        Word regs_limit{};
+        Word control_method{~0U};
     };
 
     enum Error : Word {
@@ -91,35 +111,125 @@ public:
     }
 
     /// Compiles `code` (3 words per instruction) when it differs from what was compiled.
-    void Prepare(std::span<const Word> code, std::uint64_t generation) {
+    void Prepare(std::span<const Word> code, std::uint64_t generation, bool trace_pc = false) {
+        auto& [program, compiled_generation] = programs[trace_pc];
         if (program && generation == compiled_generation) {
             return;
         }
-        program = std::make_unique<Program>(code);
+        program = std::make_unique<Program>(code, trace_pc);
         compiled_generation = generation;
     }
 
     template <typename Read, typename Emit>
     Result Execute(Word start, std::vector<Word>& parameters, std::span<Word> data_ram, Read read,
-                   Emit emit) {
-        State state;
-        state.regs.fill(0);
+                   Emit emit, Word* last_pc = nullptr) {
+        return Execute(start, parameters, data_ram, std::move(read), std::move(emit), last_pc,
+                       FastAccess{});
+    }
+
+    template <typename Read, typename Emit>
+    Result Execute(Word start, std::vector<Word>& parameters, std::span<Word> data_ram, Read read,
+                   Emit emit, Word* last_pc, const FastAccess& fast) {
+        return Execute(start, std::span<const Word>{parameters}, parameters, data_ram,
+                       std::move(read), std::move(emit), last_pc, fast);
+    }
+
+    /// Fast entry reusing a caller-owned `State` whose invariant fields (dram, fifo, fast_regs,
+    /// fast_read_mask, fast_regs_limit, control_method, user, emit, read) are already populated.
+    /// Zeroes only the registers that can be read before being written starting from `start`.
+    Result ExecuteRawPrepared(State& state, Word start, std::span<const Word> initial_params) {
+        const auto& prog = *programs[0].program;
+        if (start < prog.live_in_regs.size()) [[likely]] {
+            for (Word mask = prog.live_in_regs[start]; mask != 0; mask &= mask - 1) {
+                state.regs[static_cast<size_t>(std::countr_zero(mask))] = 0;
+            }
+        }
         state.carry = state.method = state.increment = 0;
         state.loop_count = state.loop_start = state.loop_end = 0;
         state.consumed = 0;
         state.fail_pc = 0;
+        state.last_pc = ~0U;
         state.end_next = state.stopped = state.cancel_end = 0;
         state.start = start;
         state.steps = 1000000;
-        state.params = parameters.data();
-        state.params_size = static_cast<Word>(parameters.size());
+        state.params = initial_params.data();
+        state.params_size = static_cast<Word>(initial_params.size());
+        const Word error = prog.entry(&state);
+        if (error == None) [[likely]] {
+            return {true, state.fail_pc, state.consumed, {}};
+        }
+        return {false, state.fail_pc, state.consumed, ErrorText(error)};
+    }
+
+    Result ExecuteRaw(Word start, std::span<const Word> initial_params, std::vector<Word>& fifo,
+                      std::span<Word> data_ram, void* user,
+                      bool (*emit_fn)(State*, Word, Word), Word (*read_fn)(State*, Word),
+                      const FastAccess& fast) {
+        State state;
+        std::memset(state.regs.data(), 0, sizeof(state.regs));
+        state.carry = state.method = state.increment = 0;
+        state.loop_count = state.loop_start = state.loop_end = 0;
+        state.consumed = 0;
+        state.fail_pc = 0;
+        state.last_pc = ~0U;
+        state.end_next = state.stopped = state.cancel_end = 0;
+        state.start = start;
+        state.steps = 1000000;
+        state.params = initial_params.data();
+        state.params_size = static_cast<Word>(initial_params.size());
         state.dram = data_ram.data();
-        state.fifo = &parameters;
+        state.fifo = &fifo;
+        state.fast_regs = fast.regs;
+        state.fast_shadow = fast.shadow;
+        state.fast_skip_mask = fast.skip_mask;
+        state.fast_read_mask = fast.read_mask;
+        state.fast_regs_limit = fast.regs_limit;
+        state.control_method = fast.control_method;
+        state.user = user;
+        state.emit = emit_fn;
+        state.read = read_fn;
+        const Word error = programs[0].program->entry(&state);
+        if (error == None) {
+            return {true, state.fail_pc, state.consumed, {}};
+        }
+        return {false, state.fail_pc, state.consumed, ErrorText(error)};
+    }
+
+    template <typename Read, typename Emit>
+    Result Execute(Word start, std::span<const Word> initial_params, std::vector<Word>& fifo,
+                   std::span<Word> data_ram, Read read, Emit emit, Word* last_pc,
+                   const FastAccess& fast) {
+        State state;
+        // Direct zero loop avoids MSVC STL's non-inlined _Is_all_bits_zero/memset under /Ob1.
+        for (Word& r : state.regs) {
+            r = 0;
+        }
+        state.carry = state.method = state.increment = 0;
+        state.loop_count = state.loop_start = state.loop_end = 0;
+        state.consumed = 0;
+        state.fail_pc = 0;
+        state.last_pc = ~0U;
+        state.end_next = state.stopped = state.cancel_end = 0;
+        state.start = start;
+        state.steps = 1000000;
+        state.params = initial_params.data();
+        state.params_size = static_cast<Word>(initial_params.size());
+        state.dram = data_ram.data();
+        state.fifo = &fifo;
+        state.fast_regs = fast.regs;
+        state.fast_shadow = fast.shadow;
+        state.fast_skip_mask = fast.skip_mask;
+        state.fast_read_mask = fast.read_mask;
+        state.fast_regs_limit = fast.regs_limit;
+        state.control_method = fast.control_method;
         Thunks<Read, Emit> thunks{read, emit};
         state.user = &thunks;
         state.emit = &Thunks<Read, Emit>::CallEmit;
         state.read = &Thunks<Read, Emit>::CallRead;
-        const Word error = program->entry(&state);
+        const Word error = programs[last_pc != nullptr].program->entry(&state);
+        if (last_pc != nullptr) {
+            *last_pc = state.last_pc;
+        }
         if (error == None) {
             return {true, state.fail_pc, state.consumed, {}};
         }
@@ -132,11 +242,24 @@ private:
         Read& read;
         Emit& emit;
         static bool CallEmit(State* state, Word method, Word value) {
-            const bool ok = static_cast<Thunks*>(state->user)->emit(method, value);
-            // MME_DMA_READ_FIFOED appends to the FIFO from inside the emit.
+            auto result = static_cast<Thunks*>(state->user)->emit(method, value);
+            if (method == state->control_method) [[unlikely]] {
+                // Shadow RAM control changed mid-macro: fall back to C++ for remaining emits.
+                state->fast_skip_mask = nullptr;
+                state->fast_shadow = nullptr;
+            }
+            if constexpr (std::is_same_v<decltype(result), EmitResult>) {
+                if (result != EmitResult::FifoChanged) [[likely]] {
+                    return result == EmitResult::Accepted;
+                }
+            }
             state->params = state->fifo->data();
             state->params_size = static_cast<Word>(state->fifo->size());
-            return ok;
+            if constexpr (std::is_same_v<decltype(result), EmitResult>) {
+                return true;
+            } else {
+                return result;
+            }
         }
         static Word CallRead(State* state, Word address) {
             return static_cast<Thunks*>(state->user)->read(address);
@@ -144,14 +267,16 @@ private:
     };
 
     struct Program : Xbyak::CodeGenerator {
-        explicit Program(std::span<const Word> code)
-            : Xbyak::CodeGenerator(1 << 20, Xbyak::AutoGrow) {
+        explicit Program(std::span<const Word> code, bool trace_pc_)
+            : Xbyak::CodeGenerator(1 << 20, Xbyak::AutoGrow), trace_pc{trace_pc_} {
             Generate(code);
             ready();
             entry = getCode<Word (*)(State*)>();
         }
 
         Word (*entry)(State*) = nullptr;
+        /// Per-PC bitmask of MME regs (0..23) that may be read before being unconditionally written.
+        std::vector<Word> live_in_regs;
 
     private:
         using Decoded = TuringMacroInterpreter::Decoded;
@@ -187,6 +312,9 @@ private:
 
             for (Word pc = 0; pc < count; ++pc) {
                 L(labels[pc]);
+                if (trace_pc) {
+                    mov(dword[st + offsetof(State, last_pc)], pc);
+                }
                 Instruction(pc, count, decoded[pc]);
             }
 
@@ -208,6 +336,12 @@ private:
             ret();
             const auto fail_with = [&](Xbyak::Label& label, Word error) {
                 L(label);
+                if (trace_pc) {
+                    if (error != OutsideCode && error != StepLimit) {
+                        mov(eax, dword[st + offsetof(State, last_pc)]);
+                    }
+                    mov(dword[st + offsetof(State, fail_pc)], eax);
+                }
                 mov(eax, error);
                 jmp(leave, T_NEAR);
             };
@@ -296,6 +430,92 @@ private:
                     }
                 }
             }
+            // Compute exact live-in register masks (bits 0..23) per PC via backward dataflow.
+            std::vector<Word> read_mask(count, 0);
+            std::vector<Word> kill_mask(count, 0);
+            std::vector<std::vector<Word>> succs(count);
+            const auto add_succ = [&](Word from, std::int64_t to) {
+                if (to >= 0 && to < count) {
+                    succs[from].push_back(static_cast<Word>(to));
+                }
+            };
+            for (Word pc = 0; pc < count; ++pc) {
+                const Decoded& d = decoded[pc];
+                Word r = 0;
+                Word k = 0;
+                if (d.pred_mode && d.pred_reg < 24) {
+                    r |= Word{1} << d.pred_reg;
+                }
+                const Word may_run = d.pred_mode ? (d.mask_true | d.mask_false) : 15U;
+                const Word must_run = d.pred_mode ? (d.mask_true & d.mask_false) : 15U;
+                for (Word lane = 0; lane < 2; ++lane) {
+                    if (may_run & (1U << lane)) {
+                        if (d.src_a[lane] < 24) r |= Word{1} << d.src_a[lane];
+                        if (d.src_b[lane] < 24) r |= Word{1} << d.src_b[lane];
+                    }
+                    if ((must_run & (1U << lane)) && d.dst[lane] < 24) {
+                        k |= Word{1} << d.dst[lane];
+                    }
+                }
+                read_mask[pc] = r;
+                kill_mask[pc] = k;
+                add_succ(pc, std::int64_t{pc} + 1);
+                for (Word lane = 0; lane < 2; ++lane) {
+                    if (!(may_run & (1U << lane))) continue;
+                    const Word imm = d.imm[lane];
+                    switch (d.op[lane]) {
+                    case 23:
+                        if (imm >= 2) {
+                            add_succ(pc, std::int64_t{pc} + imm);
+                            const Word end = pc + imm - 1;
+                            if (end < count) {
+                                add_succ(end, std::int64_t{pc} + 1);
+                            }
+                        }
+                        break;
+                    case 24:
+                        add_succ(pc, std::int64_t{pc} + (imm & 0x7fff));
+                        break;
+                    case 25: case 26: case 27: case 28: case 29: {
+                        const auto offset = std::int32_t(imm << 19) >> 19;
+                        if (offset != -4096) {
+                            add_succ(pc, std::int64_t{pc} + offset);
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                    }
+                }
+            }
+            live_in_regs = read_mask;
+            bool changed = true;
+            while (changed) {
+                changed = false;
+                for (Word i = count; i-- > 0;) {
+                    Word live_out = 0;
+                    for (const Word s : succs[i]) {
+                        live_out |= live_in_regs[s];
+                    }
+                    const Word next_in = read_mask[i] | (live_out & ~kill_mask[i]);
+                    if (next_in != live_in_regs[i]) {
+                        live_in_regs[i] = next_in;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        static bool UsesFifoReg(const Decoded& d, Word idx) noexcept {
+            const Word src_code = 28 + idx;
+            const Word out_code = 3 + idx;
+            if (d.pred_mode && d.pred_reg == src_code) {
+                return true;
+            }
+            return d.src_a[0] == src_code || d.src_b[0] == src_code ||
+                   d.src_a[1] == src_code || d.src_b[1] == src_code ||
+                   d.out_method[0] == out_code || d.out_emit[0] == out_code ||
+                   d.out_method[1] == out_code || d.out_emit[1] == out_code;
         }
 
         void Instruction(Word pc, Word count, const Decoded& d) {
@@ -303,7 +523,9 @@ private:
             for (Word i = 0; i < 2; ++i) {
                 const Xbyak::Reg32 load = i == 0 ? r12d : r13d;
                 if (!d.load[i]) {
-                    xor_(load, load);
+                    if (UsesFifoReg(d, i)) {
+                        xor_(load, load);
+                    }
                     continue;
                 }
                 mov(eax, dword[st + offsetof(State, consumed)]);
@@ -315,19 +537,19 @@ private:
                 mov(dword[st + offsetof(State, consumed)], eax);
             }
             if (!d.pred_mode) {
-                Body(pc, count, d, 15);
+                Body(pc, count, d, 15, true);
                 return;
             }
             Xbyak::Label when_false;
             Get(eax, d, d.pred_reg, 0);
             test(eax, eax);
             jz(when_false, T_NEAR);
-            Body(pc, count, d, d.mask_true);
+            Body(pc, count, d, d.mask_true, false);
             L(when_false);
-            Body(pc, count, d, d.mask_false);
+            Body(pc, count, d, d.mask_false, true);
         }
 
-        void Body(Word pc, Word count, const Decoded& d, Word mask) {
+        void Body(Word pc, Word count, const Decoded& d, Word mask, bool fallthrough) {
             // An inactive lane's result reads as 0 when an output selects it.
             for (Word lane = 0; lane < 2; ++lane) {
                 if (mask & (1U << lane)) continue;
@@ -369,7 +591,16 @@ private:
                 }
                 Lane(pc, d, lane);
                 // eax holds the lane's value.
-                mov(lane == 0 ? r14d : r15d, eax);
+                bool lane_selected = false;
+                for (Word out = 0; out < 2; ++out) {
+                    if (mask & (4U << out)) {
+                        lane_selected |=
+                            d.out_method[out] == lane + 1 || d.out_emit[out] == lane + 1;
+                    }
+                }
+                if (lane_selected) {
+                    mov(lane == 0 ? r14d : r15d, eax);
+                }
                 if (d.dst[lane] < 24) {
                     mov(dword[st + RegOffset(d.dst[lane])], eax);
                 } else if (d.dst[lane] != 24) {
@@ -393,10 +624,28 @@ private:
                     Output(eax, d, d.out_emit[lane]);
                     mov(arg2.cvt32(), eax);
                     mov(arg1.cvt32(), dword[st + offsetof(State, method)]);
+                    Xbyak::Label slow_emit, done_emit;
+                    mov(rax, qword[st + offsetof(State, fast_skip_mask)]);
+                    test(rax, rax);
+                    jz(slow_emit);
+                    cmp(arg1.cvt32(), dword[st + offsetof(State, fast_regs_limit)]);
+                    jae(slow_emit);
+                    cmp(byte[rax + arg1], 0);
+                    je(slow_emit);
+                    mov(rax, qword[st + offsetof(State, fast_regs)]);
+                    cmp(dword[rax + arg1 * 4], arg2.cvt32());
+                    jne(slow_emit);
+                    mov(rax, qword[st + offsetof(State, fast_shadow)]);
+                    test(rax, rax);
+                    jz(done_emit);
+                    cmp(dword[rax + arg1 * 4], arg2.cvt32());
+                    je(done_emit);
+                    L(slow_emit);
                     mov(arg0, st);
                     call(ptr[st + offsetof(State, emit)]);
                     test(al, al);
                     jz(fail_emit, T_NEAR);
+                    L(done_emit);
                     mov(eax, dword[st + offsetof(State, increment)]);
                     add(dword[st + offsetof(State, method)], eax);
                 }
@@ -437,13 +686,20 @@ private:
                 if (pc + 1 < count) {
                     cmp(eax, pc + 1);
                     jne(dispatch, T_NEAR);
-                    jmp(labels[pc + 1], T_NEAR);
+                    if (!fallthrough) {
+                        jmp(labels[pc + 1], T_NEAR);
+                    }
                 } else {
                     jmp(dispatch, T_NEAR);
                 }
             } else if (pc + 1 < count) {
-                jmp(labels[pc + 1], T_NEAR);
+                if (!fallthrough) {
+                    jmp(labels[pc + 1], T_NEAR);
+                }
             } else {
+                if (trace_pc) {
+                    mov(eax, count);
+                }
                 jmp(fail_outside, T_NEAR);
             }
         }
@@ -581,13 +837,27 @@ private:
                 Compare(op);
                 neg(eax);
                 return;
-            case 22:
+            case 22: {
                 lea(eax, ptr[rcx + rdx]);
                 and_(eax, 0xffff);
                 mov(arg1.cvt32(), eax);
+                Xbyak::Label slow_read, done_read;
+                mov(rax, qword[st + offsetof(State, fast_read_mask)]);
+                test(rax, rax);
+                jz(slow_read);
+                cmp(arg1.cvt32(), dword[st + offsetof(State, fast_regs_limit)]);
+                jae(slow_read);
+                cmp(byte[rax + arg1], 0);
+                je(slow_read);
+                mov(rax, qword[st + offsetof(State, fast_regs)]);
+                mov(eax, dword[rax + arg1 * 4]);
+                jmp(done_read);
+                L(slow_read);
                 mov(arg0, st);
                 call(ptr[st + offsetof(State, read)]);
+                L(done_read);
                 return;
+            }
             case 23: {
                 if (imm < 2) {
                     jmp(fail_loop, T_NEAR);
@@ -650,13 +920,17 @@ private:
 
         std::vector<Xbyak::Label> labels;
         std::vector<bool> loop_end, after_end;
+        const bool trace_pc;
         Xbyak::Label table, dispatch, success, leave;
         Xbyak::Label fail_underflow, fail_source, fail_destination, fail_extended, fail_merge,
             fail_loop, fail_dread, fail_dwrite, fail_output, fail_emit, fail_outside, fail_steps;
     };
 
-    std::unique_ptr<Program> program;
-    std::uint64_t compiled_generation{~std::uint64_t{0}};
+    struct Compiled {
+        std::unique_ptr<Program> program;
+        std::uint64_t generation{};
+    };
+    std::array<Compiled, 2> programs;
 };
 
 } // namespace Tegra

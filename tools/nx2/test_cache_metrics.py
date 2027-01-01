@@ -52,6 +52,13 @@ TRACE_LOG = "".join([
     line(9.00, "Nx2Boot event=shader_load_end mono_s=107.900 commit_mib=2000.0 peak_commit_mib=2100.0 "
                "seconds=6.000 graphics_records=1870 compute_records=300 queued=2000 skipped=170 "
                "deferred=64 cache_bytes=99000000 driver_cache_bytes=55000000"),
+    line(9.00, "Shader cache v2 boot load: 6.0 s, 300 of 300 compute and 1700 of 1700 graphics "
+               "pipelines built (the used list of 1700 pipelines from 2 sessions), 0 only older "
+               "sessions used and 170 more cached graphics pipelines skipped at boot, 64 admitted "
+               "for background prebuild (older sessions' first, then newest first), 106 left for "
+               "their first draw (prebuild limit 64); driver build times: 1990 under 10 ms, 8 "
+               "10-100 ms, 2 over 100 ms (4.1 s in all, longest 812.5 ms)",
+         "Render.Vulkan <Info> vk_pipeline_cache.cpp:1:x: "),
     line(9.10, "Nx2Boot event=precache_begin mono_s=108.000 commit_mib=2000.0 peak_commit_mib=2100.0 jobs=5000"),
     line(199.10, "Nx2Boot event=precache_end mono_s=298.000 commit_mib=2500.0 peak_commit_mib=4107.0 "
                  "built=4990 seconds=190.000"),
@@ -132,6 +139,12 @@ class CacheMetricsTest(unittest.TestCase):
         self.assertEqual(stutter["by_group"]["other"]["frames"], 1)
         self.assertEqual(stutter["by_cause"]["gfx_miss"]["excess_ms"], round(120.0 - 1000 / 60, 1))
 
+    def test_stutter_logged_at_33_ms_counts(self):
+        # The emulator logs a frame of 33.04 ms as ms=33.0; it still took over 33 ms.
+        result = cache_metrics.parse_log(self.write("trace.txt", TRACE_LOG + stutter(230.0, 1100, 33.04, "other")))
+        self.assertEqual(result["stutter"]["frames"], 5)
+        self.assertEqual(result["frames_over_33ms"], 5)
+
     def test_percentile_in_the_overflow_bin_is_unknown(self):
         histogram = {16: 97, 40: 1, cache_metrics.OVERFLOW_BIN_MS: 2}
         self.assertEqual(cache_metrics.percentile_from_histogram(histogram, 0.50), 16.5)
@@ -149,6 +162,13 @@ class CacheMetricsTest(unittest.TestCase):
     def test_driver_builds(self):
         result = cache_metrics.parse_log(self.write("trace.txt", TRACE_LOG))
         self.assertEqual(result["cache"]["driver_builds"], {"binary": 4, "compiled": 2, "rejected": 1})
+
+    def test_driver_build_times(self):
+        result = cache_metrics.parse_log(self.write("trace.txt", TRACE_LOG))
+        self.assertEqual(result["driver_build_times"]["boot"],
+                         {"under_10ms": 1990, "10_100ms": 8, "over_100ms": 2, "total_s": 4.1,
+                          "longest_ms": 812.5})
+        self.assertIsNone(result["driver_build_times"]["prebuild"])
 
     def test_window_limits_frames_and_stutters(self):
         result = cache_metrics.parse_log(self.write("trace.txt", TRACE_LOG), start_s=216.0)
@@ -212,6 +232,57 @@ class CacheMetricsTest(unittest.TestCase):
         with redirect_stdout(output):
             self.assertEqual(cache_metrics.main(["compare", "--a", path, "--b", path]), 0)
         self.assertIn("| precache_s | 190 | 190 | +0 | +0.0% |", output.getvalue())
+
+
+class TopStutters(unittest.TestCase):
+    def test_window_and_detail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "trace.log")
+            with open(path, "w", encoding="utf-8") as log:
+                log.write(stutter(1, 1, 200, "other"))
+                log.write(stutter(2, 2, 45, "texture"))
+                log.write(stutter(3, 3, 75, "buffer"))
+                log.write(line(3.01, "Nx2StutterDetail frame=3 ms=75.0 "
+                                     "zones=back:update buffers 41.2/3120,draw 9.8/3120 "
+                                     "sites=buffer_download:1x40.2,memory_allocate:2x1.0 "
+                                     "long=back:buffer_download 40.2"))
+                log.write(stutter(4, 4, 75, "present"))
+                log.write(stutter(5, 5, 300, "other"))
+            self.assertNotIn("top_stutters", cache_metrics.parse_log(path))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                cache_metrics.main(["parse", path, "--top", "2", "--start-s", "2", "--end-s", "4"])
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["frames_over_33ms"], 3)
+            rows = result["top_stutters"]
+            self.assertEqual([row["frame"] for row in rows], [3, 4])
+            self.assertEqual(rows[0]["builds"], {"gfx": 1, "compute": 0})
+            self.assertEqual(rows[0]["detail"], {
+                "zones": "back:update buffers 41.2/3120,draw 9.8/3120",
+                "sites": "buffer_download:1x40.2,memory_allocate:2x1.0",
+                "long": "back:buffer_download 40.2",
+            })
+            self.assertIsNone(rows[1]["detail"])
+
+    def test_truncated_builds(self):
+        lines = [cache_metrics.Line(1, "Nx2Stutter frame=1 ms=55.0 cause=other builds=gfx:1,compute:")]
+        rows = cache_metrics.analyze(lines, top=1)["top_stutters"]
+        self.assertIsNone(rows[0]["builds"])
+
+    def test_separate_sessions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "trace.log")
+            with open(path, "w", encoding="utf-8") as log:
+                log.write(line(1, "Booting game: 0000000000000001"))
+                log.write(stutter(2, 1, 80, "other"))
+                log.write(line(2.01, "Nx2StutterDetail frame=1 ms=80.0 zones=none sites=none long=none"))
+                log.write(line(3, "Booting game: 0000000000000002"))
+                log.write(stutter(4, 1, 40, "other"))
+            rows = cache_metrics.parse_log(path, top=10)["top_stutters"]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["ms"], 40)
+            self.assertIsNone(rows[0]["detail"])
+            self.assertEqual(cache_metrics.parse_log(path, start_s=5, top=1)["top_stutters"], [])
 
 
 if __name__ == "__main__":

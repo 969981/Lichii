@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <cstring>
 #include <memory>
 #include <mutex>
 
@@ -266,6 +267,14 @@ void Jit::SetRegisters(const std::array<std::uint64_t, 31>& value) {
     impl->Regs() = value;
 }
 
+void Jit::GetFirstRegisters(std::span<std::uint64_t, 8> out) const {
+    std::memcpy(out.data(), impl->Regs().data(), out.size_bytes());
+}
+
+void Jit::SetFirstRegisters(std::span<const std::uint64_t, 8> in) {
+    std::memcpy(impl->Regs().data(), in.data(), in.size_bytes());
+}
+
 Vector Jit::GetVector(std::size_t index) const {
     auto& vec = impl->VecRegs();
     return {vec[index * 2], vec[index * 2 + 1]};
@@ -317,6 +326,10 @@ void Jit::ClearExclusiveState() {
 
 bool Jit::IsExecuting() const {
     return impl->IsExecuting();
+}
+
+std::shared_ptr<SharedCodeCache> MakeSharedCodeCache() {
+    return nullptr;
 }
 
 std::string Jit::Disassemble() const {

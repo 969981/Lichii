@@ -3,14 +3,72 @@
 
 #pragma once
 
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <string_view>
 
+#include "common/common_types.h"
 #include "core/file_sys/vfs/vfs_types.h"
 
 namespace Core::Crypto {
 
 class NczCache;
+
+/**
+ * Bounds solid NCZ decoding on the calling thread while it lives. A read that needs more than
+ * `bytes` of new decoding, or any decoding once `cancel` is set, returns nothing; the reader
+ * stays usable and decodes it for a later read made without the limit.
+ */
+class SolidDecodeLimit {
+public:
+    SolidDecodeLimit(const std::atomic_bool& cancel, u64 bytes);
+    ~SolidDecodeLimit();
+    SolidDecodeLimit(const SolidDecodeLimit&) = delete;
+    SolidDecodeLimit& operator=(const SolidDecodeLimit&) = delete;
+
+    /// The limit alive on this thread, if any.
+    static SolidDecodeLimit* Current();
+
+    bool Cancelled() const {
+        return cancel.load(std::memory_order_relaxed);
+    }
+    /// Whether a read may decode `needed` bytes, counting it when not.
+    bool Allows(u64 needed);
+    /// Reads refused because they needed more than `bytes` of decoding.
+    u64 Refused() const {
+        return refused;
+    }
+
+private:
+    const std::atomic_bool& cancel;
+    const u64 bytes;
+    u64 refused{};
+    SolidDecodeLimit* const previous;
+};
+
+/**
+ * Reports the solid NCZ decoding that the calling thread waits for while it lives. `callback` runs
+ * before each chunk of up to 1 MiB, with the bytes decoded and the bytes the read needs. Once it
+ * returns false, reads that need more decoding return nothing; the readers stay usable.
+ * The reader is locked during the callback, which must not read from it.
+ */
+class SolidDecodeProgress {
+public:
+    using Callback = std::function<bool(u64 decoded, u64 needed)>;
+
+    explicit SolidDecodeProgress(Callback callback);
+    ~SolidDecodeProgress();
+    SolidDecodeProgress(const SolidDecodeProgress&) = delete;
+    SolidDecodeProgress& operator=(const SolidDecodeProgress&) = delete;
+
+    bool Continue(u64 decoded, u64 needed);
+
+private:
+    const Callback callback;
+    bool stopped{};
+    SolidDecodeProgress* const previous;
+};
 
 /**
  * Opens block or solid NCZ as an NCA VirtualFile, preserving CTR encryption. Blocks are

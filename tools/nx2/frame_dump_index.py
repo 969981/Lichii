@@ -47,7 +47,9 @@ def card(entry):
     image = (f'<a href="{html.escape(png)}"><img loading="lazy" src="{html.escape(png)}"></a>'
              if png else '<div class="noimg">no preview</div>')
     rows = [
-        ("format", f"{entry.get('format', '?')} {entry.get('width', '?')}x{entry.get('height', '?')}"
+        ("format", f"{entry.get('format', '?')}"
+                   + (f" (decoded {entry['decoded']})" if entry.get("decoded") else "")
+                   + f" {entry.get('width', '?')}x{entry.get('height', '?')}"
                    + (f"x{entry['depth']}" if entry.get("depth", 1) > 1 else "")
                    + f" L{entry.get('level', 0)}/{entry.get('layer', 0)}"
                    + (" rescaled" if entry.get("rescaled") else "")),
@@ -57,6 +59,8 @@ def card(entry):
         ("max", fmt_list(entry.get("max"))),
         ("mean", fmt_list(entry.get("mean"))),
     ]
+    if "gpu_written" in entry:
+        rows.append(("gpu wrote", "yes" if entry["gpu_written"] else "no"))
     if any(entry.get("nan") or []) or any(entry.get("inf") or []):
         rows.append(("nan/inf", f"{fmt_list(entry.get('nan'))} / {fmt_list(entry.get('inf'))}"))
     table = "".join(f"<tr><th>{k}</th><td>{html.escape(str(v))}</td></tr>" for k, v in rows)

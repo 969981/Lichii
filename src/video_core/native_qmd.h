@@ -9,9 +9,10 @@
 #include <span>
 #include <string_view>
 #include <type_traits>
-#include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "common/container/unordered_map.h"
 
 namespace VideoCommon::GpuTrace {
 struct StateAccess;
@@ -45,6 +46,16 @@ public:
     using Word = std::uint32_t;
     using Address = std::uint64_t;
     using Descriptor = std::array<Word, 64>;
+    // A release or dependent action can expose the results before another launch.
+    static bool PublishesCompletion(const Descriptor& qmd) {
+        for (const auto base : ReleaseSlots) {
+            if (qmd[base + 1] & (1U << 23)) {
+                return true;
+            }
+        }
+        return (qmd[16] & 1U) != 0;
+    }
+
     struct RejectShaderDispatch { bool operator()(const Descriptor&) const { return false; } };
     /// A scheduler with a table of its own, not the one the channels share: the split GPU thread's
     /// front runs the scheduling ahead of its back to know what the launches release
@@ -65,6 +76,14 @@ public:
     }
     [[nodiscard]] std::size_t StateCount() const {
         return table->size();
+    }
+    void Clear() {
+        table->clear();
+        undo.clear();
+        attempting = false;
+    }
+    static void ClearSharedStates() {
+        shared_states.clear();
     }
     /// The split GPU thread's front runs signals it may have to take back, where it can't read a
     /// QMD as the back will yet (FrontQmdView): from BeginAttempt on, Signal records what it
@@ -128,7 +147,7 @@ public:
                         }
                     }
                 }
-                std::erase_if(states, [](const auto& entry) {
+                boost::unordered::erase_if(states, [](const auto& entry) {
                     return entry.second.completed && entry.second.deferred == 0;
                 });
                 if (states.size() >= 4096) return "QMD cache limit";
@@ -185,7 +204,7 @@ public:
             const bool dispatched = !(qmd[12] && (qmd[13] & 0xffff) && (qmd[14] & 0xffff)) || dispatch(qmd);
             if (!dispatched) error = "native shader dispatch required";
             if (trace) trace("run", request.address, dispatched ? 1 : 0);
-            state.completed = true;
+            states[request.address].completed = true;
             for (std::size_t slot = 0; slot < ReleaseSlots.size(); ++slot) {
                 const Word base = ReleaseSlots[slot];
                 const Word flags = qmd[base + 1];
@@ -225,9 +244,9 @@ private:
     // One table for every channel: a QMD's dependency counter is state of the QMD itself, and
     // title 1 schedules a QMD on one channel while another decrements it (a decrement that
     // arrived first was kept by the other channel's scheduler and the QMD never launched).
-    static inline std::unordered_map<Address, State> shared_states;
-    std::unordered_map<Address, State> own_states;
-    std::unordered_map<Address, State>* table{&shared_states};
+    static inline Common::unordered_map<Address, State> shared_states;
+    Common::unordered_map<Address, State> own_states;
+    Common::unordered_map<Address, State>* table{&shared_states};
     /// BeginAttempt: the states the attempt changed, as they were (none: the QMD had no state).
     bool attempting{};
     std::vector<std::pair<Address, std::optional<State>>> undo;

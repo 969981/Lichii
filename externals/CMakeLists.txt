@@ -102,22 +102,12 @@ endif()
 # Vulkan stuff
 AddDependentPackages(vulkan-headers vulkan-utility-libraries)
 
+if (ENABLE_LSFG4)
+    add_subdirectory(lsfg4-vk)
+endif()
+
 # frozen
 AddJsonPackage(frozen)
-
-# DiscordRPC
-if (USE_DISCORD_PRESENCE)
-    if (ARCHITECTURE_arm64)
-        add_compile_definitions(RAPIDJSON_ENDIAN=RAPIDJSON_LITTLEENDIAN)
-    endif()
-
-    AddJsonPackage(discord-rpc)
-
-    if (DiscordRPC_ADDED)
-        target_include_directories(discord-rpc INTERFACE ${DiscordRPC_SOURCE_DIR}/include)
-        add_library(DiscordRPC::discord-rpc ALIAS discord-rpc)
-    endif()
-endif()
 
 # SimpleIni
 AddJsonPackage(simpleini)
@@ -132,7 +122,8 @@ if(ENABLE_CUBEB)
                 target_compile_options(speex PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-sign-compare>)
             endif()
             set_target_properties(cubeb PROPERTIES COMPILE_OPTIONS "")
-            target_compile_options(cubeb INTERFACE
+            # Only for its own files: as INTERFACE options they would turn the checks off in ours
+            target_compile_options(cubeb PRIVATE
                 $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-implicit-const-int-float-conversion>
                 $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-shadow>
                 $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-missing-declarations>
@@ -152,7 +143,24 @@ if(ENABLE_CUBEB)
     endif()
 endif()
 
-if (NOT LICHII_USE_BUNDLED_SDL3)
+# libusb, before SDL3 so a source-built SDL3 can use it
+if (ENABLE_LIBUSB)
+    add_subdirectory(libusb)
+endif()
+
+# The prebuilt SDL3 lacks the raw Switch 2 rumble path and, on Windows, libusb too.
+# Linux needs the libusb enumeration fix even without RenHDrum (#3350).
+if (ENABLE_LIBUSB AND LICHII_USE_BUNDLED_SDL3 AND (MSVC OR LINUX))
+    message(STATUS "Building SDL3 with libusb for Switch 2 controllers")
+    AddJsonPackage(NAME sdl3 FORCE_BUNDLED_PACKAGE ON OPTIONS
+        "SDL_SHARED OFF"
+        "SDL_STATIC ON"
+        "SDL_INSTALL OFF"
+        "SDL_TEST_LIBRARY OFF"
+        "SDL_HIDAPI ON"
+        "SDL_HIDAPI_LIBUSB ON"
+        "SDL_HIDAPI_LIBUSB_SHARED OFF")
+elseif (NOT LICHII_USE_BUNDLED_SDL3)
     if (NOT WIN32)
         # Yuzu itself needs: Atomic Audio Events Joystick Haptic Sensor Threads Timers
         # Since 2.0.18 Atomic+Threads required for HIDAPI/libusb (see https://github.com/libsdl-org/SDL/issues/5095)
@@ -173,7 +181,7 @@ if (NOT LICHII_USE_BUNDLED_SDL3)
         set(SDL_FILE ON)
     endif()
 
-    AddJsonPackage(sdl3)
+    AddJsonPackage(NAME sdl3 OPTIONS "SDL_INSTALL OFF")
 else()
     message(STATUS "Using bundled SDL3")
     AddJsonPackage(sdl3-ci)
@@ -263,14 +271,6 @@ endif()
 # getopt
 if (MSVC)
     add_subdirectory(getopt)
-endif()
-
-# Glad
-add_subdirectory(glad)
-
-# libusb
-if (ENABLE_LIBUSB)
-    add_subdirectory(libusb)
 endif()
 
 # VMA

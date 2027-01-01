@@ -14,6 +14,7 @@
 #include "core/hle/service/vi/container.h"
 #include "core/hle/service/vi/display_list.h"
 #include "core/hle/service/vi/vsync_manager.h"
+#include "video_core/nx2.h"
 
 constexpr auto FrameNs = std::chrono::nanoseconds{1000000000 / 60};
 
@@ -52,7 +53,11 @@ Conductor::Conductor(Core::System& system, Container& container, DisplayList& di
 }
 
 Conductor::~Conductor() {
-    m_system.CoreTiming().UnscheduleEvent(m_event);
+    {
+        std::scoped_lock lk{m_activity_mutex};
+        m_destroyed = true;
+        m_system.CoreTiming().UnscheduleEvent(m_event);
+    }
 
     if (m_system.IsMulticore()) {
         m_thread.request_stop();
@@ -62,14 +67,29 @@ Conductor::~Conductor() {
 
 void Conductor::LinkVsyncEvent(u64 display_id, Event* event) {
     if (auto it = m_vsync_managers.find(display_id); it != m_vsync_managers.end()) {
-        it->second.LinkVsyncEvent(event);
+        if (it->second.LinkVsyncEvent(event) &&
+            m_linked_vsync_events.fetch_add(1, std::memory_order_release) == 0) {
+            OnActivityChanged();
+        }
     }
 }
 
 void Conductor::UnlinkVsyncEvent(u64 display_id, Event* event) {
     if (auto it = m_vsync_managers.find(display_id); it != m_vsync_managers.end()) {
-        it->second.UnlinkVsyncEvent(event);
+        if (it->second.UnlinkVsyncEvent(event)) {
+            m_linked_vsync_events.fetch_sub(1, std::memory_order_release);
+        }
     }
+}
+
+void Conductor::OnActivityChanged() {
+    std::scoped_lock lk{m_activity_mutex};
+    if (m_destroyed || !m_event) {
+        return;
+    }
+    const auto next = std::chrono::nanoseconds{this->GetNextTicks()};
+    m_system.CoreTiming().UnscheduleEvent(m_event, Core::Timing::UnscheduleEventType::NoWait);
+    m_system.CoreTiming().ScheduleLoopingEvent(next, next, m_event);
 }
 
 void Conductor::ProcessVsync() {
@@ -99,10 +119,17 @@ void Conductor::VsyncThread(std::stop_token token) {
 }
 
 s64 Conductor::GetNextTicks() const {
+    // Switch 2 titles present through vi2 without opening VI::Container layers or linking
+    // VI::VsyncManager events; avoid spinning CoreTiming and VSyncThread at 6 kHz when idle.
+    if (!m_container.HasOpenLayers() &&
+        m_linked_vsync_events.load(std::memory_order_acquire) == 0) {
+        return FrameNs.count();
+    }
+
     const auto& settings = Settings::values;
     auto speed_scale = 1.f;
     if (settings.use_multi_core.GetValue()) {
-        if (settings.use_speed_limit.GetValue()) {
+        if (Settings::SpeedLimitEnabled()) {
             // Scales the speed based on speed_limit setting on MC. SC is handled by
             // SpeedLimiter::DoSpeedLimiting.
             speed_scale = 100.f / Settings::SpeedLimit();
@@ -113,7 +140,9 @@ s64 Conductor::GetNextTicks() const {
     }
 
     // Adjust by speed limit determined during composition.
-    speed_scale /= m_compose_speed_scale;
+    if (!Settings::OnlineSpeedLocked()) {
+        speed_scale /= m_compose_speed_scale;
+    }
 
     if (m_system.GetNVDECActive() && settings.use_video_framerate.GetValue()) {
         // Run at intended presentation rate during video playback.
@@ -125,17 +154,24 @@ s64 Conductor::GetNextTicks() const {
 }
 
 s64 Conductor::GetFramePeriodNs() const {
+    if (const auto interval = Tegra::g_nx2_guest_frame_interval_ns.load(std::memory_order_relaxed);
+        interval != 0) {
+        return static_cast<s64>(interval);
+    }
+
     const auto& settings = Settings::values;
     f32 speed_scale = 1.f;
     bool unlocked = false;
     if (settings.use_multi_core.GetValue()) {
-        if (settings.use_speed_limit.GetValue()) {
+        if (Settings::SpeedLimitEnabled()) {
             speed_scale = 100.f / Settings::SpeedLimit();
         } else {
             unlocked = true;
         }
     }
-    speed_scale /= m_compose_speed_scale;
+    if (!Settings::OnlineSpeedLocked()) {
+        speed_scale /= m_compose_speed_scale;
+    }
 
     const f32 effective_fps = 60.f / static_cast<f32>(m_swap_interval);
     s64 period = static_cast<s64>(speed_scale * (1000000000.f / effective_fps));

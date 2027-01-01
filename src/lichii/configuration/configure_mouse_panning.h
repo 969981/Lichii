@@ -3,33 +3,27 @@
 #pragma once
 
 #include <memory>
-#include <QDialog>
-
-namespace InputCommon {
-class InputSubsystem;
-}
+#include "lichii/spotlight/dialog.h"
 
 namespace Ui {
 class ConfigureMousePanning;
 }
 
-class ConfigureMousePanning : public QDialog {
+class ConfigureMousePanning : public Spotlight::Dialog {
     Q_OBJECT
 
 public:
-    explicit ConfigureMousePanning(QWidget* parent, InputCommon::InputSubsystem* input_subsystem_,
-                                   float right_stick_deadzone, float right_stick_range);
+    explicit ConfigureMousePanning(QWidget* parent, bool mouse_enabled_, float right_stick_deadzone,
+                                   float right_stick_range);
     ~ConfigureMousePanning() override;
 
-public slots:
-    void ApplyConfiguration();
-
 private:
+    void ApplyConfiguration();
     void closeEvent(QCloseEvent* event) override;
     void SetConfiguration(float right_stick_deadzone, float right_stick_range);
     void SetDefaultConfiguration();
     void ConnectEvents();
 
-    InputCommon::InputSubsystem* input_subsystem;
+    const bool mouse_enabled;
     std::unique_ptr<Ui::ConfigureMousePanning> ui;
 };

@@ -15,6 +15,7 @@
 //      https://link.springer.com/chapter/10.1007/978-3-642-37051-9_6
 //
 
+#include <algorithm>
 #include <deque>
 #include <map>
 #include <span>
@@ -22,6 +23,9 @@
 #include "common/hash.h"
 #include <variant>
 #include <vector>
+
+#include <boost/container/flat_map.hpp>
+#include <boost/container/small_vector.hpp>
 
 #include "shader_recompiler/frontend/ir/basic_block.h"
 #include "shader_recompiler/frontend/ir/opcodes.h"
@@ -50,7 +54,6 @@ struct OverflowFlagTag : FlagTag {
 };
 
 struct GotoVariable : FlagTag {
-    GotoVariable() = default;
     explicit GotoVariable(u32 index_) : index{index_} {}
 
     auto operator<=>(const GotoVariable&) const noexcept = default;
@@ -133,7 +136,6 @@ enum class Status {
 
 struct ReadState {
     ReadState(IR::Block* block_) : block{block_} {}
-    ReadState() = default;
 
     IR::Block* block{};
     IR::Value result{};
@@ -196,7 +198,12 @@ public:
                     IR::Inst* phi{&*block->PrependNewInst(block->begin(), IR::Opcode::Phi)};
                     phi->SetFlags(IR::TypeOf(UndefOpcode(variable)));
 
-                    incomplete_phis[block].insert_or_assign(variable, phi);
+                    auto& phis{incomplete_phis[block]};
+                    if (const auto it{phis.find(variable)}; it != phis.end()) {
+                        it->second = phi;
+                    } else {
+                        phis.emplace(variable, phi);
+                    }
                     stack.back().result = IR::Value{&*phi};
                 } else if (const std::span imm_preds = block->ImmPredecessors();
                            imm_preds.size() == 1) {
@@ -249,15 +256,32 @@ public:
     }
 
     void SealBlock(IR::Block* block) {
-        const auto it{incomplete_phis.find(block)};
-        if (it != incomplete_phis.end()) {
-            for (auto& pair : it->second) {
-                auto& variant{pair.first};
-                auto& phi{pair.second};
-                std::visit([&](auto& variable) { AddPhiOperands(variable, *phi, block); }, variant);
-            }
+        boost::container::flat_map<Variant, IR::Inst*> phis;
+        if (const auto it{incomplete_phis.find(block)}; it != incomplete_phis.end()) {
+            phis = std::move(it->second);
+            incomplete_phis.erase(it);
+        }
+        for (auto& pair : phis) {
+            auto& variant{pair.first};
+            auto& phi{pair.second};
+            std::visit([&](auto& variable) { AddPhiOperands(variable, *phi, block); }, variant);
         }
         block->SsaSeal();
+    }
+
+    /// A reached block can come after one that isn't, which is never visited nor sealed: what was
+    /// read through that one is undefined. Call it once every reached block is sealed.
+    void DefineUnreachedReads() {
+        for (auto& [block, phis] : incomplete_phis) {
+            if (block->IsSsaSealed()) {
+                continue;
+            }
+            for (const auto& [variant, phi] : phis) {
+                const IR::Opcode undef_opcode{std::visit(
+                    [](const auto& variable) { return UndefOpcode(variable); }, variant)};
+                TryRemoveTrivialPhi(*phi, block, undef_opcode);
+            }
+        }
     }
 
 private:
@@ -351,7 +375,8 @@ private:
     }
 
     // TODO: Windows dies with stack exhaustion?
-    std::unordered_map<IR::Block*, std::map<Variant, IR::Inst*>> incomplete_phis;
+    Common::unordered_map<IR::Block*, boost::container::flat_map<Variant, IR::Inst*>>
+        incomplete_phis;
     DefTable current_def;
     // ReadVariable never nests, so its walk stack can be shared
     std::vector<ReadState> read_stack;
@@ -432,19 +457,26 @@ void VisitBlock(Pass& pass, IR::Block* block) {
 }
 
 IR::Type GetConcreteType(IR::Inst* inst) {
+    boost::container::small_vector<IR::Inst*, 16> visited;
     std::deque<IR::Inst*> queue;
+    visited.push_back(inst);
     queue.push_back(inst);
     while (!queue.empty()) {
         IR::Inst* current = queue.front();
         queue.pop_front();
         const size_t num_args{current->NumArgs()};
         for (size_t i = 0; i < num_args; ++i) {
-            const auto set_type = current->Arg(i).Type();
+            const IR::Value resolved{current->Arg(i).Resolve()};
+            const auto set_type = resolved.Type();
             if (set_type != IR::Type::Opaque) {
                 return set_type;
             }
-            if (!current->Arg(i).IsImmediate()) {
-                queue.push_back(current->Arg(i).Inst());
+            if (!resolved.IsImmediate()) {
+                IR::Inst* const next_inst{resolved.Inst()};
+                if (std::ranges::find(visited, next_inst) == visited.end()) {
+                    visited.push_back(next_inst);
+                    queue.push_back(next_inst);
+                }
             }
         }
     }
@@ -458,6 +490,7 @@ void SsaRewritePass(IR::Program& program) {
     for (auto block = program.post_order_blocks.rbegin(); block != end; ++block) {
         VisitBlock(pass, *block);
     }
+    pass.DefineUnreachedReads();
     for (auto block = program.post_order_blocks.rbegin(); block != end; ++block) {
         for (IR::Inst& inst : (*block)->Instructions()) {
             if (inst.GetOpcode() == IR::Opcode::Phi) {

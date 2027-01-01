@@ -3,15 +3,20 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <fmt/format.h>
 
 #include "common/scope_exit.h"
 #include "common/unique_function.h"
@@ -19,6 +24,29 @@
 #include "video_core/shader_jobs.h"
 
 namespace Vulkan {
+
+/// Wall times of driver builds (vkCreate*Pipelines), counted in the ranges that tell a pipeline the
+/// driver's own cache held (a few milliseconds) from one it compiled (tens to thousands)
+class DriverBuildTimes {
+public:
+    void Add(std::chrono::steady_clock::duration elapsed) {
+        const double ms = std::chrono::duration<double, std::milli>(elapsed).count();
+        ++counts[ms < 10.0 ? 0 : (ms < 100.0 ? 1 : 2)];
+        total_ms += ms;
+        longest_ms = std::max(longest_ms, ms);
+    }
+
+    std::string Summary() const {
+        return fmt::format("{} under 10 ms, {} 10-100 ms, {} over 100 ms ({:.1f} s in all, longest "
+                           "{:.1f} ms)",
+                           counts[0], counts[1], counts[2], total_ms / 1000.0, longest_ms);
+    }
+
+private:
+    std::array<size_t, 3> counts{};
+    double total_ms{};
+    double longest_ms{};
+};
 
 /// Shader cache v2: cached pipelines built in the background as Background jobs of one batch. A
 /// lookup of one still queued drops it, so the caller builds it as it builds any pipeline it lacks
@@ -41,10 +69,15 @@ public:
         size_t failed;
         size_t taken_unfinished; ///< Taken by a lookup while still queued or building
         size_t unclaimed;        ///< Built, and no lookup has taken them yet
+        size_t left_out;         ///< Not built, as there was no room
+        DriverBuildTimes driver_builds;
     };
 
-    explicit ScheduledPrebuild(VideoCommon::ShaderJobScheduler& jobs_)
-        : jobs{jobs_}, batch{jobs_.CreateBatch()} {}
+    /// `has_room_`: asked on the workers before each translation and build; a pipeline there is no
+    /// room for is left to the lookup that needs it.
+    explicit ScheduledPrebuild(VideoCommon::ShaderJobScheduler& jobs_,
+                               std::function<bool()> has_room_ = {})
+        : jobs{jobs_}, batch{jobs_.CreateBatch()}, has_room{std::move(has_room_)} {}
 
     ~ScheduledPrebuild() {
         Stop();
@@ -79,6 +112,9 @@ public:
                         if (context.StopRequested()) {
                             return {};
                         }
+                        if (LeaveOut()) {
+                            return {};
+                        }
                         pipeline = translate();
                     }
                     if (!pipeline) {
@@ -87,8 +123,15 @@ public:
                         return {};
                     }
                     return [this, entry, pipeline = std::move(pipeline)]() mutable {
+                        // Translations run far ahead of the builds, which take the memory.
+                        if (LeaveOut()) {
+                            return;
+                        }
+                        const auto begin = std::chrono::steady_clock::now();
                         pipeline->Build();
+                        const auto elapsed = std::chrono::steady_clock::now() - begin;
                         std::scoped_lock entry_lock{mutex};
+                        driver_builds.Add(elapsed);
                         if (pipeline->Failed()) {
                             ++failed;
                             return;
@@ -143,6 +186,53 @@ public:
         return std::move(entry->pipeline);
     }
 
+    /// Returns nullopt while the job is pending, leaving it registered for a later lookup.
+    /// An engaged null pointer means the key is absent or its build did not succeed.
+    [[nodiscard]] std::optional<std::unique_ptr<Pipeline>> TryTakeReady(const Key& key) {
+        std::scoped_lock lock{mutex};
+        const auto it = entries.find(key);
+        if (it == entries.end()) {
+            return std::unique_ptr<Pipeline>{};
+        }
+        if (!it->second->job.Ready()) {
+            return std::nullopt;
+        }
+        auto pipeline = std::move(it->second->pipeline);
+        entries.erase(it);
+        return pipeline;
+    }
+
+    /// Nonblocking lookup used when the caller will build `key` live if not ready: returns the
+    /// built pipeline when ready, otherwise cancels any pending job and drops the entry without
+    /// waiting so a duplicate build is not retained unclaimed.
+    [[nodiscard]] std::unique_ptr<Pipeline> TakeIfReadyOrCancel(const Key& key) {
+        std::shared_ptr<Entry> entry;
+        {
+            std::scoped_lock lock{mutex};
+            const auto it = entries.find(key);
+            if (it == entries.end()) {
+                return nullptr;
+            }
+            if (it->second->job.Ready()) {
+                auto pipeline = std::move(it->second->pipeline);
+                entries.erase(it);
+                return pipeline;
+            }
+            entry = std::move(it->second);
+            entries.erase(it);
+        }
+        if (const auto cancelled = jobs.CancelQueued(entry->job)) {
+            if (*cancelled == VideoCommon::ShaderJobStatus::Queued) {
+                Translated();
+            }
+        } else {
+            jobs.Cancel(entry->job);
+        }
+        std::scoped_lock lock{mutex};
+        ++taken_unfinished;
+        return nullptr;
+    }
+
     /// Calls `done` once every build added so far was translated, on the thread that translated
     /// the last one, or now when none is left. Never once Stop() returned.
     void AfterTranslations(Common::UniqueFunction<void> done) {
@@ -168,6 +258,8 @@ public:
             .taken_unfinished = taken_unfinished,
             .unclaimed = static_cast<size_t>(std::ranges::count_if(
                 entries, [](const auto& entry) { return entry.second->pipeline != nullptr; })),
+            .left_out = left_out,
+            .driver_builds = driver_builds,
         };
     }
 
@@ -192,6 +284,15 @@ public:
     }
 
 private:
+    bool LeaveOut() {
+        if (!has_room || has_room()) {
+            return false;
+        }
+        std::scoped_lock lock{mutex};
+        ++left_out;
+        return true;
+    }
+
     void Translated() {
         Common::UniqueFunction<void> done;
         {
@@ -207,11 +308,14 @@ private:
 
     VideoCommon::ShaderJobScheduler& jobs;
     VideoCommon::ShaderJobBatch batch;
+    std::function<bool()> has_room;
     size_t translating{}; ///< Builds added and not translated yet
     Common::UniqueFunction<void> after_translations;
     size_t built{};
     size_t failed{};
     size_t taken_unfinished{};
+    size_t left_out{};
+    DriverBuildTimes driver_builds;
     bool stopped{};
     mutable std::mutex mutex;
     std::unordered_map<Key, std::shared_ptr<Entry>> entries;

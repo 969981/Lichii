@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
@@ -10,9 +14,12 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "common/crash_record.h"
 #include "common/logging.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vma.h"
+#include "video_core/vulkan_common/vulkan_address_map.h"
+#include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan::vk {
@@ -101,6 +108,7 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkCmdBlitImage);
     X(vkCmdClearAttachments);
     X(vkCmdClearColorImage);
+    X(vkCmdClearDepthStencilImage);
     X(vkCmdCopyBuffer);
     X(vkCmdCopyBufferToImage);
     X(vkCmdCopyImage);
@@ -115,6 +123,14 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkCmdDrawIndirectCount);
     X(vkCmdDrawIndexedIndirectCount);
     X(vkCmdDrawIndirectByteCountEXT);
+#ifdef LICHII_ENABLE_VTX_HLE
+    X(vkCmdDrawMeshTasksIndirectEXT);
+    X(vkCmdDrawMeshTasksIndirectCountEXT);
+    X(vkCmdPushDescriptorSetKHR);
+    X(vkCmdSetPolygonModeEXT);
+    X(vkCmdSetProvokingVertexModeEXT);
+    X(vkResetDescriptorPool);
+#endif
     X(vkCmdDrawMeshTasksEXT);
     X(vkCmdEndConditionalRenderingEXT);
     X(vkCmdEndQuery);
@@ -122,6 +138,7 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkCmdEndTransformFeedbackEXT);
     X(vkCmdEndDebugUtilsLabelEXT);
     X(vkCmdFillBuffer);
+    X(vkCmdUpdateBuffer);
     X(vkCmdPipelineBarrier);
     X(vkCmdPipelineBarrier2);
     X(vkCmdPushConstants);
@@ -144,6 +161,8 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkCmdSetDepthTestEnableEXT);
     X(vkCmdSetDepthWriteEnableEXT);
     X(vkCmdSetPrimitiveRestartEnableEXT);
+    // Adapted from Eglantine src/video_core/vulkan_common/vulkan_wrapper.cpp at d8eb780f8a (kraibse).
+    X(vkCmdSetPrimitiveRestartIndexEXT);
     X(vkCmdSetRasterizerDiscardEnableEXT);
     X(vkCmdSetAlphaToCoverageEnableEXT);
     X(vkCmdSetAlphaToOneEnableEXT);
@@ -249,12 +268,19 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkUpdateDescriptorSetWithTemplate);
     X(vkUpdateDescriptorSets);
     X(vkGetBufferDeviceAddress);
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (!dld.vkGetBufferDeviceAddress) {
+        Proc(dld.vkGetBufferDeviceAddress, dld, "vkGetBufferDeviceAddressKHR", device);
+    }
+#endif
     X(vkGetDescriptorSetLayoutSizeEXT);
     X(vkGetDescriptorSetLayoutBindingOffsetEXT);
     X(vkGetDescriptorEXT);
     X(vkCmdBindDescriptorBuffersEXT);
     X(vkCmdSetDescriptorBufferOffsetsEXT);
     X(vkWaitForFences);
+    X(vkWaitForPresentKHR);
+    X(vkWaitForPresent2KHR);
     X(vkWaitSemaphores);
 
     // Support for timeline semaphores is mandatory in Vulkan 1.2
@@ -301,6 +327,9 @@ void SetObjectName(const DeviceDispatch* dld, VkDevice device, T handle, VkObjec
     if (dld->vkSetDebugUtilsObjectNameEXT) {
         Check(dld->vkSetDebugUtilsObjectNameEXT(device, &name_info));
     }
+    if (Vulkan::AddressMap::Wanted()) {
+        Vulkan::AddressMap::Get().Name(reinterpret_cast<u64>(handle), name);
+    }
 }
 
 } // Anonymous namespace
@@ -326,6 +355,7 @@ bool Load(VkInstance instance, InstanceDispatch& dld) noexcept {
     X(vkGetPhysicalDeviceFormatProperties2);
     X(vkGetPhysicalDeviceProperties2);
     X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
+    X(vkGetPhysicalDeviceSurfaceCapabilities2KHR);
     X(vkGetPhysicalDeviceSurfaceFormatsKHR);
     X(vkGetPhysicalDeviceSurfacePresentModesKHR);
     X(vkGetPhysicalDeviceSurfaceSupportKHR);
@@ -337,8 +367,22 @@ bool Load(VkInstance instance, InstanceDispatch& dld) noexcept {
            X(vkEnumerateDeviceExtensionProperties) && X(vkEnumeratePhysicalDevices) &&
            X(vkGetDeviceProcAddr) && X(vkGetPhysicalDeviceFormatProperties) &&
            X(vkGetPhysicalDeviceMemoryProperties) && X(vkGetPhysicalDeviceMemoryProperties2) &&
-           X(vkGetPhysicalDeviceProperties) && X(vkGetPhysicalDeviceQueueFamilyProperties);
+           X(vkGetPhysicalDeviceProperties) && X(vkGetPhysicalDeviceQueueFamilyProperties) &&
+           X(vkGetPhysicalDeviceSparseImageFormatProperties);
 #undef X
+}
+
+Exception::Exception(VkResult result_, Common::MemoryNumbers::Refused refused) : result{result_} {
+    if (IsMemoryError(result)) {
+        Common::CrashRecord::SetOutOfMemory(refused);
+        Common::MemoryNumbers::NoteRefused(refused);
+    }
+}
+
+Exception::~Exception() {
+    if (IsMemoryError(result)) {
+        Common::CrashRecord::SetOutOfMemory(std::nullopt);
+    }
 }
 
 const char* Exception::what() const noexcept {
@@ -502,10 +546,36 @@ Instance Instance::Create(u32 version, Span<const char*> layers, Span<const char
 }
 
 std::vector<VkPhysicalDevice> Instance::EnumeratePhysicalDevices() const {
-    u32 num;
-    Check(dld->vkEnumeratePhysicalDevices(handle, &num, nullptr));
-    std::vector<VkPhysicalDevice> physical_devices(num);
-    Check(dld->vkEnumeratePhysicalDevices(handle, &num, physical_devices.data()));
+    // VK_INCOMPLETE is a success code: some devices weren't returned. The list can change between
+    // the two calls, so ask again, with room to spare in case the count is short. An implicit layer
+    // can leave the list incomplete every time; the devices it did return are valid.
+    constexpr u32 MaxAttempts = 4;
+    constexpr u32 SpareRoom = 8;
+    std::vector<VkPhysicalDevice> physical_devices;
+    VkResult result = VK_INCOMPLETE;
+    for (u32 attempt = 0; attempt < MaxAttempts && result == VK_INCOMPLETE; ++attempt) {
+        u32 num = 0;
+        if (const VkResult count_result = dld->vkEnumeratePhysicalDevices(handle, &num, nullptr);
+            count_result != VK_INCOMPLETE) {
+            Check(count_result);
+        }
+        num += attempt == 0 ? 0 : SpareRoom;
+        physical_devices.assign(num, VkPhysicalDevice{});
+        result = dld->vkEnumeratePhysicalDevices(handle, &num, physical_devices.data());
+        if (result != VK_INCOMPLETE) {
+            Check(result);
+        }
+        physical_devices.resize(std::min<size_t>(num, physical_devices.size()));
+        std::erase(physical_devices, VkPhysicalDevice{});
+    }
+    if (result == VK_INCOMPLETE) {
+        if (physical_devices.empty()) {
+            throw Exception(result);
+        }
+        LOG_WARNING(Render_Vulkan,
+                    "The Vulkan device list stayed incomplete, using the {} device(s) it returned",
+                    physical_devices.size());
+    }
     SortPhysicalDevices(physical_devices, *dld);
     return physical_devices;
 }
@@ -524,12 +594,24 @@ DebugReportCallback Instance::CreateDebugReportCallback(
     return DebugReportCallback(object, handle, *dld);
 }
 
+bool Image::IsDeviceLocal() const noexcept {
+    if (!handle || !allocation) {
+        return false;
+    }
+    VkMemoryPropertyFlags flags{};
+    vmaGetAllocationMemoryProperties(allocator, allocation, &flags);
+    return (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+}
+
 void Image::SetObjectNameEXT(const char* name) const {
     SetObjectName(dld, owner, handle, VK_OBJECT_TYPE_IMAGE, name);
 }
 
 void Image::Release() const noexcept {
     if (handle) {
+        if (allocation != VK_NULL_HANDLE) {
+            NoteImageFreed(allocator, allocation);
+        }
         vmaDestroyImage(allocator, handle, allocation);
     }
 }
@@ -538,13 +620,19 @@ Image::MemoryBlock Image::GetMemoryBlock() const noexcept {
     if (allocation == nullptr) {
         return {};
     }
+    if (cached_memory_block_valid) {
+        return cached_memory_block;
+    }
     VmaAllocationInfo2 info{};
     vmaGetAllocationInfo2(allocator, allocation, &info);
     if (info.dedicatedMemory) {
-        return {0, info.blockSize, info.allocationInfo.size};
+        cached_memory_block = {0, info.blockSize, info.allocationInfo.size};
+    } else {
+        cached_memory_block = {reinterpret_cast<u64>(info.allocationInfo.deviceMemory),
+                               info.blockSize, info.allocationInfo.size};
     }
-    return {reinterpret_cast<u64>(info.allocationInfo.deviceMemory), info.blockSize,
-            info.allocationInfo.size};
+    cached_memory_block_valid = true;
+    return cached_memory_block;
 }
 
 void Buffer::Flush() const {
@@ -1047,6 +1135,20 @@ VkSurfaceCapabilitiesKHR PhysicalDevice::GetSurfaceCapabilitiesKHR(VkSurfaceKHR 
     VkSurfaceCapabilitiesKHR capabilities;
     Check(dld->vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, surface, &capabilities));
     return capabilities;
+}
+
+bool PhysicalDevice::GetSurfaceCapabilities2KHR(VkSurfaceKHR surface,
+                                                VkSurfaceCapabilities2KHR& capabilities) const {
+    if (dld->vkGetPhysicalDeviceSurfaceCapabilities2KHR == nullptr) {
+        return false;
+    }
+    const VkPhysicalDeviceSurfaceInfo2KHR info{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
+        .pNext = nullptr,
+        .surface = surface,
+    };
+    Check(dld->vkGetPhysicalDeviceSurfaceCapabilities2KHR(physical_device, &info, &capabilities));
+    return true;
 }
 
 std::vector<VkSurfaceFormatKHR> PhysicalDevice::GetSurfaceFormatsKHR(VkSurfaceKHR surface) const {

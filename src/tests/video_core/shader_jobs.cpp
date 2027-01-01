@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -20,6 +21,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "video_core/renderer_vulkan/pipeline_eviction_policy.h"
 #include "video_core/renderer_vulkan/pipeline_build.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache_prebuild.h"
 #include "video_core/shader_jobs.h"
@@ -293,6 +295,13 @@ TEST_CASE("Shader job budget admits by in-flight bytes", "[video_core][shader_jo
         },
         60));
     first_entered.get_future().wait();
+    // The other workers are kept busy until both later jobs are queued, so the first one that is
+    // free sees both.
+    Gate worker_gate;
+    std::vector<ShaderJobHandle> blockers;
+    for (int i = 0; i < 3; ++i) {
+        blockers.push_back(Block(scheduler, worker_gate));
+    }
     std::atomic<int> entered{};
     const auto second = scheduler.Submit(CpuJob(
         Soon,
@@ -308,7 +317,15 @@ TEST_CASE("Shader job budget admits by in-flight bytes", "[video_core][shader_jo
             later_gate.Wait();
         },
         30));
-    std::this_thread::sleep_for(50ms);
+    worker_gate.Open();
+    for (const auto& blocker : blockers) {
+        blocker.Wait();
+    }
+    for (const auto until = std::chrono::steady_clock::now() + 20s;
+         scheduler.Stats().budget_stalls == 0 && entered == 0 &&
+         std::chrono::steady_clock::now() < until;) {
+        std::this_thread::sleep_for(1ms);
+    }
     const auto held = scheduler.Stats();
     const bool both_queued =
         second.Status() == ShaderJobStatus::Queued && third.Status() == ShaderJobStatus::Queued;
@@ -594,6 +611,43 @@ TEST_CASE("Shader job stage exceptions fail only that job", "[video_core][shader
     REQUIRE(stats.in_flight_bytes == 0);
 }
 
+TEST_CASE("Timed shader waits promote queued work without running it on the caller",
+          "[video_core][shader_jobs]") {
+    ShaderJobScheduler scheduler{Config(1, 1)};
+    Gate gate;
+    const auto blocker = Block(scheduler, gate);
+    const auto caller = std::this_thread::get_id();
+    std::atomic<bool> ran{};
+    std::atomic<bool> ran_on_caller{};
+    const auto job = scheduler.Submit(CpuJob(Background, [&] {
+        ran = true;
+        ran_on_caller = std::this_thread::get_id() == caller;
+    }));
+    const bool zero_ready = scheduler.WaitFor(job, 0ns);
+    const auto zero_priority = job.Priority();
+    const bool ready = scheduler.WaitFor(job, 2ms);
+    const bool ran_before_release = ran.load();
+    const auto priority = job.Priority();
+    gate.Open();
+    blocker.Wait();
+    job.Wait();
+    CHECK_FALSE(zero_ready);
+    CHECK(zero_priority == Background);
+    CHECK_FALSE(ready);
+    CHECK_FALSE(ran_before_release);
+    CHECK_FALSE(ran_on_caller.load());
+    CHECK(priority == NeedNow);
+    CHECK(scheduler.WaitFor(job, 0ns));
+}
+
+// On macOS a stage RunOrWait takes runs on a thread with a larger stack that the caller joins.
+// The tests below show it ran there by the workers being busy while it finished.
+#ifdef __APPLE__
+constexpr bool StagesRunOnCaller = false;
+#else
+constexpr bool StagesRunOnCaller = true;
+#endif
+
 TEST_CASE("RunOrWait runs a queued job on the waiting thread", "[video_core][shader_jobs]") {
     ShaderJobScheduler scheduler{Config(1, 1)};
     Gate gate;
@@ -611,11 +665,53 @@ TEST_CASE("RunOrWait runs a queued job on the waiting thread", "[video_core][sha
     REQUIRE(timed_out);
     REQUIRE(job.Status() == ShaderJobStatus::Done);
     REQUIRE(job.Priority() == NeedNow);
-    REQUIRE(cpu_thread == std::this_thread::get_id());
-    REQUIRE(driver_thread == std::this_thread::get_id());
+    if constexpr (StagesRunOnCaller) {
+        REQUIRE(cpu_thread == std::this_thread::get_id());
+    }
+    REQUIRE(driver_thread == cpu_thread);
     REQUIRE(stats.priorities[0].done == 1);
     REQUIRE(stats.priorities[0].running == 1);
     REQUIRE(blocker.Status() == ShaderJobStatus::Done);
+}
+
+TEST_CASE("RunOrWait runs the driver stage of a job whose CPU stage it waited out",
+          "[video_core][shader_jobs]") {
+    ShaderJobScheduler scheduler{Config(1, 1)};
+    Gate driver_gate;
+    const auto busy_driver = scheduler.Submit(
+        TwoStageJob(Background, [](ShaderJobContext&) {}, [&driver_gate] { driver_gate.Wait(); }));
+    WaitForStatus(busy_driver, ShaderJobStatus::Driver);
+
+    Gate cpu_gate;
+    std::thread::id driver_thread;
+    const auto job = scheduler.Submit(TwoStageJob(
+        Background, [&cpu_gate](ShaderJobContext&) { cpu_gate.Wait(); },
+        [&driver_thread] { driver_thread = std::this_thread::get_id(); }));
+    WaitForStatus(job, ShaderJobStatus::Cpu);
+
+    std::promise<std::thread::id> waiter_id;
+    auto waited = waiter_id.get_future();
+    std::thread waiter{[&] {
+        scheduler.RunOrWait(job);
+        waiter_id.set_value(std::this_thread::get_id());
+    }};
+    while (job.Priority() != NeedNow) {
+        std::this_thread::sleep_for(1ms);
+    }
+    std::this_thread::sleep_for(20ms);
+    cpu_gate.Open();
+    const bool returned = waited.wait_for(5s) == std::future_status::ready;
+    const bool driver_still_busy = busy_driver.Status() == ShaderJobStatus::Driver;
+    driver_gate.Open();
+    waiter.join();
+    busy_driver.Wait();
+
+    REQUIRE(returned);
+    REQUIRE(driver_still_busy);
+    REQUIRE(job.Status() == ShaderJobStatus::Done);
+    if constexpr (StagesRunOnCaller) {
+        REQUIRE(driver_thread == waited.get());
+    }
 }
 
 #ifdef __linux__
@@ -661,6 +757,8 @@ TEST_CASE("Shader jobs stay consistent with many producers", "[video_core][shade
                 const size_t index = static_cast<size_t>(producer * JobsPerProducer + i);
                 const auto priority = static_cast<ShaderJobPriority>(random() % 3);
                 Runs& run = runs[index];
+                const auto first_estimate = random() % 400;
+                const auto second_estimate = random() % 400;
                 handles[index] = scheduler.Submit(
                     TwoStageJob(
                         priority,
@@ -668,7 +766,7 @@ TEST_CASE("Shader jobs stay consistent with many producers", "[video_core][shade
                             ++run.cpu;
                             context.ReportCpuBytes(context.StopRequested() ? 0 : 100);
                         },
-                        [&run] { ++run.driver; }, random() % 400, random() % 400),
+                        [&run] { ++run.driver; }, first_estimate, second_estimate),
                     i % 2 == 0 ? &batch : nullptr);
                 const ShaderJobHandle& handle = handles[index];
                 switch (random() % 10) {
@@ -743,7 +841,7 @@ TEST_CASE("ParallelFor calls every index once, helped by the calling thread",
     const auto self = std::this_thread::get_id();
     std::atomic<int> here{};
     VideoCommon::ParallelFor(scheduler, 50, [&](size_t) {
-        if (std::this_thread::get_id() == self) {
+        if (!StagesRunOnCaller || std::this_thread::get_id() == self) {
             ++here;
         }
     });
@@ -825,6 +923,89 @@ TEST_CASE("A lookup waits for a prebuild a worker is building", "[video_core][sh
     REQUIRE(builds == 1);
 }
 
+TEST_CASE("A nonwaiting lookup leaves the running prebuild registered until it completes",
+          "[video_core][shader_jobs][prebuild]") {
+    struct BlockingPipeline {
+        Gate& building;
+        Gate& release;
+        int builds{};
+
+        void Build() {
+            ++builds;
+            building.Open();
+            release.Wait();
+        }
+        bool Failed() const {
+            return false;
+        }
+    };
+
+    ShaderJobScheduler scheduler{Config(1, 1)};
+    Gate building;
+    Gate release;
+    Vulkan::ScheduledPrebuild<int, BlockingPipeline> prebuild{scheduler};
+    const auto translate = [&] {
+        return std::make_unique<BlockingPipeline>(building, release);
+    };
+    ShaderJobHandle job;
+    REQUIRE(prebuild.Add(1, 0, 0, translate, &job));
+    building.Wait();
+
+    auto lookup = std::async(std::launch::async, [&] { return prebuild.TryTakeReady(1); });
+    const auto status = lookup.wait_for(2s);
+    const bool still_registered =
+        status == std::future_status::ready && !prebuild.Add(1, 0, 0, translate);
+    release.Open();
+    REQUIRE(status == std::future_status::ready);
+    REQUIRE_FALSE(lookup.get().has_value());
+    REQUIRE(still_registered);
+
+    job.Wait();
+    const auto ready = prebuild.TryTakeReady(1);
+    REQUIRE(ready.has_value());
+    REQUIRE(*ready != nullptr);
+    REQUIRE((*ready)->builds == 1);
+    const auto missing = prebuild.TryTakeReady(1);
+    REQUIRE(missing.has_value());
+    REQUIRE(*missing == nullptr);
+    REQUIRE(prebuild.Finished()->taken_unfinished == 0);
+}
+
+TEST_CASE("The prebuild stops while the PC still has memory for the game's graphics",
+          "[video_core][shader_jobs]") {
+    // A PC with 32 GiB of RAM and 11,261 cached pipelines no draw used, at 0.4 MiB each: 10 GiB of
+    // commit left when the prebuild starts.
+    constexpr u64 MiB = u64{1} << 20;
+    constexpr u64 PipelineCommit = 400 * 1024;
+    constexpr int Cached = 11261;
+    constexpr u64 Start = 10 * 1024 * MiB;
+    ShaderJobScheduler scheduler{Config(4, 4)};
+    std::atomic<int> builds{};
+    const auto room = [&builds] { return Start - static_cast<u64>(builds) * PipelineCommit; };
+    TestPrebuild prebuild{scheduler,
+                          [&room] { return Vulkan::RoomForUnusedPipeline(0, room()); }};
+    for (int key = 0; key < Cached; ++key) {
+        REQUIRE(prebuild.Add(key, 0, 0, [&] { return std::make_unique<TestPipeline>(builds); }));
+    }
+    prebuild.Batch().Wait();
+
+    // Whatever was in flight when the room ended is built.
+    REQUIRE(room() + 64 * PipelineCommit >= 8 * 1024 * MiB);
+    REQUIRE(builds > 5000);
+    const auto outcome = prebuild.Finished();
+    REQUIRE(outcome->built == static_cast<size_t>(builds.load()));
+    REQUIRE(outcome->left_out == Cached - outcome->built);
+    REQUIRE(outcome->failed == 0);
+    // One left out is the lookup's to build, at once.
+    std::optional<std::chrono::steady_clock::duration> waited;
+    size_t missing = 0;
+    for (int key = 0; key < Cached; ++key) {
+        missing += prebuild.Take(key, &waited) == nullptr ? 1 : 0;
+    }
+    REQUIRE(missing == outcome->left_out);
+    REQUIRE_FALSE(waited.has_value());
+}
+
 TEST_CASE("Prebuilds built in the background are taken without building again",
           "[video_core][shader_jobs]") {
     ShaderJobScheduler scheduler{Config(2, 2)};
@@ -872,12 +1053,31 @@ TEST_CASE("A prebuild reports what became of its builds once all have ended",
     REQUIRE(outcome->failed == 2);
     REQUIRE(outcome->taken_unfinished == 1);
     REQUIRE(outcome->unclaimed == 1);
+    // Pipelines 0 and 2 reached the driver (2 failed there), in whichever range a loaded host
+    // put them
+    size_t fast{}, medium{}, slow{};
+    REQUIRE(std::sscanf(outcome->driver_builds.Summary().c_str(),
+                        "%zu under 10 ms, %zu 10-100 ms, %zu over 100 ms", &fast, &medium,
+                        &slow) == 3);
+    REQUIRE(fast + medium + slow == 2);
 
     // Taken once built: no wait to report
     std::optional<std::chrono::steady_clock::duration> no_wait;
     REQUIRE(prebuild.Take(0, &no_wait) != nullptr);
     REQUIRE_FALSE(no_wait.has_value());
     REQUIRE(prebuild.Finished()->unclaimed == 0);
+}
+
+TEST_CASE("Driver build times are counted in the ranges of a cache hit and a compile",
+          "[video_core][shader_jobs]") {
+    Vulkan::DriverBuildTimes times;
+    REQUIRE(times.Summary() ==
+            "0 under 10 ms, 0 10-100 ms, 0 over 100 ms (0.0 s in all, longest 0.0 ms)");
+    for (const auto elapsed : {1ms, 9ms, 10ms, 99ms, 100ms, 1500ms}) {
+        times.Add(elapsed);
+    }
+    REQUIRE(times.Summary() ==
+            "2 under 10 ms, 2 10-100 ms, 2 over 100 ms (1.7 s in all, longest 1500.0 ms)");
 }
 
 TEST_CASE("A prebuild's job ends once its pipeline is built or dropped",

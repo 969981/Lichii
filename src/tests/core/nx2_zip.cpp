@@ -9,7 +9,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "common/fs/file.h"
+#include "common/fs/fs.h"
 #include "core/debugger/nx2_zip.h"
+#include "tests/common/temp_dir.h"
 
 using Core::Nx2Debug::ZipWriter;
 
@@ -21,8 +24,24 @@ std::vector<u8> Bytes(std::string_view text) {
 
 } // Anonymous namespace
 
+TEST_CASE("Write a bug report ZIP in a deep profile", "[core][nx2_zip][long-path]") {
+    namespace FS = Common::FS;
+    const Tests::TempDir directory{"lichii-zip"};
+    const auto root = directory / std::string(130, 'x') / std::string(130, 'y');
+    REQUIRE(FS::CreateDirs(root));
+    const auto path = root / "report.zip";
+    {
+        ZipWriter zip{path};
+        zip.Add(ZipWriter::Prepare("bundle.json", Bytes("{}"), false));
+        zip.Finish();
+    }
+    CHECK(FS::ReadStringFromFile(path, FS::FileType::BinaryFile).starts_with("PK\x03\x04"));
+    CHECK(FS::RemoveDirRecursively(root));
+}
+
 TEST_CASE("Bug bundle zip sizes match what is written", "[core][nx2_zip]") {
-    const auto path = std::filesystem::temp_directory_path() / "lichii-nx2-zip-test.zip";
+    const Tests::TempDir directory{"lichii-nx2-zip-test"};
+    const auto path = directory / "bundle.zip";
     const std::vector<u8> repeated = Bytes(std::string(4096, 'a'));
     const std::vector<u8> short_text = Bytes("ab");
 
@@ -44,7 +63,6 @@ TEST_CASE("Bug bundle zip sizes match what is written", "[core][nx2_zip]") {
     std::ifstream file{path, std::ios::binary};
     const std::vector<char> written{std::istreambuf_iterator<char>{file}, {}};
     file.close();
-    std::filesystem::remove(path);
     REQUIRE(written.size() == size);
     REQUIRE(std::string(written.data(), 4) == "PK\x03\x04");
     REQUIRE(std::string(written.data() + written.size() - 22, 4) == "PK\x05\x06");

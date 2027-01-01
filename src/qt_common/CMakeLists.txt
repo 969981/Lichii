@@ -19,12 +19,20 @@ add_library(qt_common STATIC
 
     util/path.h util/path.cpp
     util/game.h util/game.cpp
+    util/custom_game_metadata.cpp
     util/meta.h util/meta.cpp
     util/content.h util/content.cpp
     util/rom.h util/rom.cpp
     util/applet.h util/applet.cpp
     util/compress.h util/compress.cpp
     util/fs.h util/fs.cpp
+    util/save_backups.h util/save_backups.cpp util/save_archive.h
+    util/console_saves.h util/console_saves.cpp
+    util/save_remote.h util/save_remote.cpp
+    util/save_sync.h util/save_sync.cpp
+    util/save_webdav.h util/save_webdav.cpp
+    util/save_rclone.h util/save_rclone.cpp
+    util/password_store.h util/password_store.cpp
     util/mod.h util/mod.cpp
     util/vk.h util/vk.cpp
 
@@ -33,6 +41,9 @@ add_library(qt_common STATIC
 
     game_list/model.h game_list/model.cpp
     game_list/worker.h game_list/worker.cpp
+    game_list/patch_cache.h
+    game_list/scan_cache.h
+    game_list/scan_settings.h
     game_list/game_list_p.h
 
     qt_string_lookup.h
@@ -41,29 +52,68 @@ add_library(qt_common STATIC
     discord/discord.h
     render/context.h
     render/emu_thread.h render/emu_thread.cpp)
+set_target_properties(qt_common PROPERTIES AUTOGEN_ORIGIN_DEPENDS OFF)
+
+if (LICHII_TESTS)
+    add_executable(game_list_patch_cache_tests
+        ../../tools/integration/game_list_patch_cache_test.cpp)
+    target_include_directories(game_list_patch_cache_tests PRIVATE ..)
+    target_link_libraries(game_list_patch_cache_tests PRIVATE Qt6::Core)
+    add_test(NAME game_list_patch_cache_tests COMMAND game_list_patch_cache_tests)
+
+    add_executable(game_list_scan_settings_tests
+        ../../tools/integration/game_list_scan_settings_test.cpp)
+    target_include_directories(game_list_scan_settings_tests PRIVATE ..)
+    add_test(NAME game_list_scan_settings_tests COMMAND game_list_scan_settings_tests)
+
+    add_executable(game_list_scan_cache_tests
+        ../../tools/integration/game_list_scan_cache_test.cpp)
+    target_include_directories(game_list_scan_cache_tests PRIVATE ..)
+    target_link_libraries(game_list_scan_cache_tests PRIVATE Qt6::Core)
+    add_test(NAME game_list_scan_cache_tests COMMAND game_list_scan_cache_tests)
+
+    add_executable(game_list_worker_tests
+        ../../tools/integration/game_list_worker_test.cpp)
+    target_include_directories(game_list_worker_tests PRIVATE ..)
+    target_compile_definitions(game_list_worker_tests PRIVATE
+        LICHII_NX_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../tests/core/nx_fixtures")
+    target_link_libraries(game_list_worker_tests PRIVATE qt_common core frontend_common
+        video_core Qt6::Widgets zstd::zstd ${PLATFORM_LIBRARIES})
+    if (NOT MSVC)
+        target_compile_options(game_list_worker_tests PRIVATE
+            -Wno-unused-variable -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME game_list_worker_tests COMMAND game_list_worker_tests)
+    set_tests_properties(game_list_worker_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
 
 if (UNIX)
     target_sources(qt_common PRIVATE gui_settings.cpp gui_settings.h)
 endif()
 
-create_target_directory_groups(qt_common)
-
 if (USE_DISCORD_PRESENCE)
     target_sources(qt_common PRIVATE
+        discord/activity.h
         discord/discord_impl.cpp
         discord/discord_impl.h
+        discord/ipc/discord_ipc.cpp
+        discord/ipc/discord_ipc.h
+        discord/ipc/discord_socket.cpp
+        discord/ipc/discord_socket.h
     )
-    target_link_libraries(qt_common PUBLIC DiscordRPC::discord-rpc httplib::httplib)
-
-    if (LICHII_USE_BUNDLED_OPENSSL)
-        target_link_libraries(qt_common PUBLIC OpenSSL::SSL OpenSSL::Crypto)
-    endif()
-
+    target_link_libraries(qt_common PRIVATE Qt6::Network nlohmann_json::nlohmann_json)
     target_compile_definitions(qt_common PUBLIC USE_DISCORD_PRESENCE)
 endif()
 
 # TODO(crueter)
-target_link_libraries(qt_common PRIVATE Qt6::Widgets)
+target_link_libraries(qt_common PRIVATE Qt6::Widgets Qt6::Network)
+if (WIN32)
+    target_link_libraries(qt_common PRIVATE advapi32)
+elseif (APPLE)
+    target_link_libraries(qt_common PRIVATE "-framework CoreFoundation" "-framework Security")
+else()
+    target_link_libraries(qt_common PRIVATE Qt6::DBus)
+endif()
 
 target_compile_definitions(qt_common PUBLIC
     # Use QStringBuilder for string concatenation to reduce
@@ -84,13 +134,10 @@ target_compile_definitions(qt_common PUBLIC
     QT_NO_URL_CAST_FROM_STRING
 )
 
-target_link_libraries(qt_common PRIVATE core Qt6::Core Qt6::Concurrent SimpleIni::SimpleIni QuaZip::QuaZip)
+target_link_libraries(qt_common PRIVATE core Qt6::Core Qt6::Concurrent SimpleIni::SimpleIni QuaZip::QuaZip
+    OpenSSL::Crypto)
 target_link_libraries(qt_common PUBLIC frozen::frozen-headers Vulkan::Headers)
 target_link_libraries(qt_common PRIVATE gamemode::headers frontend_common)
-
-if (ENABLE_OPENGL)
-    target_compile_definitions(qt_common PUBLIC HAS_OPENGL)
-endif()
 
 if (UNIX AND NOT APPLE)
     if (DEFINED Qt6Gui_PRIVATE_INCLUDE_DIRS)

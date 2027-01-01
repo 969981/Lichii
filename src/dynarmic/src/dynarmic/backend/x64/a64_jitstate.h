@@ -44,9 +44,10 @@ struct A64JitState {
     static constexpr size_t RSB_PTR_MASK = RSB_SIZE - 1;
 
     std::array<u64, 31> reg{};
+    volatile u32 halt_reason = 0;
+    u32 cpsr_nzcv = 0;
     u64 sp = 0;
     u64 pc = 0;
-    u32 cpsr_nzcv = 0;
     u32 fpsr_exc = 0;
     u32 fpsr_qc = 0;
     u32 fpcr = 0;
@@ -56,7 +57,6 @@ struct A64JitState {
     // For internal use (See: BlockOfCode::RunCode)
     u32 guest_MXCSR = 0x00001f80;
     u32 asimd_MXCSR = 0x00009fc0;
-    volatile u32 halt_reason = 0;
 
     // Exclusive state
     u8 exclusive_state = 0;
@@ -70,6 +70,16 @@ struct A64JitState {
     u64 host_stack_base = 0;   // rsp with no guest call frames
     u64 host_stack_limit = 0;  // a call below this drops all frames
     u8 check_bit = 0;
+
+    // This Jit's own objects, read by emitted code so one block serves every Jit.
+    u64 callbacks = 0;  // UserCallbacks*
+    u64 jit_impl = 0;
+    u64 user_config = 0;  // const UserConfig*
+    u64 tpidr_el0 = 0;
+    u64 tpidrro_el0 = 0;
+    u64 exclusive_address = 0;  // this processor's slot in the global monitor
+    u64 exclusive_value = 0;
+    u64 fast_dispatch_table = 0;
 
     u32 GetPstate() const {
         return NZCV::FromX64(cpsr_nzcv);

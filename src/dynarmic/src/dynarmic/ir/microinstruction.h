@@ -84,8 +84,57 @@ public:
     Inst* next_pseudoop = nullptr; //8 (14)
     unsigned use_count = 0; //4 (0)
     unsigned name = 0; //4 (4)
+    static constexpr u8 NoHostLoc = 0xFF;
+    // Cached HostLoc index maintained by the x64 RegAlloc for O(1) ValueLocation lookups.
+    u8 reg_alloc_loc = NoHostLoc;
     alignas(64) std::array<Value, max_arg_count> args; //16 * 4 = 64 (1 cache line)
 };
 //static_assert(sizeof(Inst) == 128);
+
+inline Value::Value(Inst* value)
+        : type(Type::Opaque) {
+    inner.inst = value;
+}
+
+inline bool Value::IsIdentity() const noexcept {
+    return type == Type::Opaque && inner.inst->GetOpcode() == Opcode::Identity;
+}
+
+inline Value Value::ResolveIdentity() const noexcept {
+    Value value = *this;
+    while (value.IsIdentity()) {
+        value = value.inner.inst->args[0];
+    }
+    return value;
+}
+
+inline bool Value::IsEmpty() const noexcept {
+    return type == Type::Void;
+}
+
+inline bool Value::IsImmediate() const noexcept {
+    Value const* value = this;
+    while (value->IsIdentity()) {
+        value = &value->inner.inst->args[0];
+    }
+    return value->type != Type::Opaque;
+}
+
+inline Type Value::GetType() const noexcept {
+    Value const* value = this;
+    while (value->IsIdentity()) {
+        value = &value->inner.inst->args[0];
+    }
+    return value->type == Type::Opaque ? GetTypeOf(value->inner.inst->GetOpcode()) : value->type;
+}
+
+inline Inst* Value::GetInst() const {
+    ASSERT(type == Type::Opaque);
+    return inner.inst;
+}
+
+inline Type Inst::GetType() const {
+    return op == Opcode::Identity ? args[0].GetType() : GetTypeOf(op);
+}
 
 }  // namespace Dynarmic::IR

@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
@@ -16,12 +20,21 @@
 #include "common/display_hdr.h"
 #include "common/logging.h"
 #include <ranges>
+#include "common/nx2_activity.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core_timing.h"
+#include "core/nx2_protect_stats.h"
 #include "core/frontend/graphics_context.h"
 #include "video_core/capture.h"
+#ifdef LICHII_ENABLE_VTX_HLE
+#include "common/game_presets.h"
+#include "core/hle/nvn/hle_running.h"
+#include "video_core/renderer_vulkan/nvn/nvn_context.h"
+#include "video_core/renderer_vulkan/vtx_device_requirements.h"
+#endif
 #include "video_core/gpu.h"
+#include "video_core/gpu_split.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/present.h"
 #include "video_core/render_trace.h"
@@ -36,7 +49,9 @@
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/textures/decoders.h"
+#include "video_core/video_core.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
+#include "video_core/vulkan_common/vulkan_address_map.h"
 #include "video_core/vulkan_common/vulkan_debug_callback.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_instance.h"
@@ -144,14 +159,23 @@ VkSurfaceFormatKHR ChooseOutputFormat(const vk::PhysicalDevice& physical, VkSurf
 
 } // Anonymous namespace
 
-Device CreateDevice(const vk::Instance& instance, const vk::InstanceDispatch& dld, VkSurfaceKHR surface) {
+VkPhysicalDevice SelectPhysicalDevice(const vk::Instance& instance) {
     const std::vector<VkPhysicalDevice> devices = instance.EnumeratePhysicalDevices();
-    const u32 device_index = Settings::values.vulkan_device.GetValue();
-    if (device_index >= u32(devices.size())) {
-        LOG_ERROR(Render_Vulkan, "Invalid device index {}!", device_index);
+    VideoCore::g_start_failure.graphics_cards = static_cast<u32>(devices.size());
+    if (devices.empty()) {
+        LOG_ERROR(Render_Vulkan, "No Vulkan devices were found");
         throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
     }
-    const vk::PhysicalDevice physical_device(devices[device_index], dld);
+    const u32 device_index = Settings::values.vulkan_device.GetValue();
+    if (device_index >= devices.size()) {
+        LOG_WARNING(Render_Vulkan, "Device index {} is out of range, using device 0", device_index);
+        return devices.front();
+    }
+    return devices[device_index];
+}
+
+Device CreateDevice(const vk::Instance& instance, const vk::InstanceDispatch& dld, VkSurfaceKHR surface) {
+    const vk::PhysicalDevice physical_device(SelectPhysicalDevice(instance), dld);
     return Device(*instance, physical_device, surface, dld);
 }
 
@@ -177,6 +201,8 @@ try
     // Create debug messenger if debug is enabled
     , debug_messenger(Settings::values.renderer_debug ? CreateDebugUtilsCallback(instance)
                                                     : vk::DebugUtilsMessenger{})
+    , address_messenger(AddressMap::Wanted() ? CreateAddressBindingCallback(instance, dld)
+                                             : vk::DebugUtilsMessenger{})
     // Create surface
     , surface(CreateSurface(instance, render_window.GetWindowInfo()))
     , device(CreateDevice(instance, dld, *surface))
@@ -202,19 +228,22 @@ try
                    memory_allocator,
                    present_manager,
                    scheduler,
-                   PresentFiltersForDisplay)
+                   PresentFiltersForDisplay,
+                   display_filter_fallback)
     , blit_capture(device_memory,
                    device,
                    memory_allocator,
                    present_manager,
                    scheduler,
-                   PresentFiltersForDisplay)
+                   PresentFiltersForDisplay,
+                   display_filter_fallback)
     , blit_applet(device_memory,
                   device,
                   memory_allocator,
                   present_manager,
                   scheduler,
-                  PresentFiltersForAppletCapture)
+                  PresentFiltersForAppletCapture,
+                  applet_filter_fallback)
     , rasterizer(render_window, gpu, device_memory, device, memory_allocator, state_tracker, scheduler)
 #ifdef HAS_LSFG
     , frame_gen(memory_allocator, scheduler)
@@ -265,18 +294,74 @@ try
                 {"pipeline_binary", device.IsKhrPipelineBinarySupported()},
             },
     };
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (device.VtxRequested()) {
+        const auto& dispatch = device.GetDispatchLoader();
+        const VtxDeviceCapabilities caps{
+            .buffer_address = device.IsBufferDeviceAddressSupported() &&
+                              dispatch.vkGetBufferDeviceAddress != nullptr,
+            .shader_int64 = device.IsShaderInt64Supported(),
+            .timeline = device.HasTimelineSemaphore(),
+            .wait_semaphores = dispatch.vkWaitSemaphores != nullptr,
+            .get_counter = dispatch.vkGetSemaphoreCounterValue != nullptr,
+            .subgroup_size = device.GetDefaultSubgroupSize(),
+            .compute_warp_control = device.IsExtSubgroupSizeControlSupported() &&
+                                    device.IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT),
+        };
+        if (const char* missing = caps.FallbackReason()) {
+            Settings::SetNvnFallbackReason(missing);
+            LOG_WARNING(Render_Vulkan, "{} Using the emulated GPU.", missing);
+        } else {
+            try {
+                nvn_context = std::make_unique<Nvn::Context>(
+                    device, scheduler, present_manager, render_window, gpu.ShaderNotify(),
+                    turbo_mode ? std::function<void()>{[this] { turbo_mode->QueueSubmitted(); }}
+                               : std::function<void()>{});
+                nvn_context->SetScreenshotRequests(renderer_settings);
+                if (Settings::GetCurrentProgramID() == Settings::MarioKartWorldProgramId) {
+                    present_manager.EnablePresentThread();
+                }
+                LOG_INFO(Render_Vulkan, "VTX-HLE Vulkan replay context created");
+            } catch (const std::exception& exception) {
+                nvn_context.reset();
+                const auto reason =
+                    fmt::format("VTX-HLE initialization failed: {}", exception.what());
+                Settings::SetNvnFallbackReason(reason);
+                LOG_ERROR(Render_Vulkan, "{} Using the emulated GPU.", reason);
+            }
+        }
+    }
+#endif
     Report();
 } catch (const vk::Exception& exception) {
     LOG_ERROR(Render_Vulkan, "Vulkan initialization failed with error: {}", exception.what());
+    VideoCore::g_start_failure.vulkan_error = exception.what();
     throw std::runtime_error{fmt::format("Vulkan initialization error {}", exception.what())};
 }
 
+#ifdef LICHII_ENABLE_VTX_HLE
+VideoCommon::Nvn::Sink* RendererVulkan::NvnSink() {
+    return nvn_context.get();
+}
+#endif
+
 RendererVulkan::~RendererVulkan() {
+#ifdef LICHII_ENABLE_VTX_HLE
+    nvn_context.reset();
+#endif
     scheduler.RegisterOnSubmit([] {});
+#ifdef HAS_LSFG
+    frame_gen.DrainSubmissions();
+#endif
     void(device.GetLogical().WaitIdle());
 }
 
 void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebuffers) {
+    if (VideoCommon::GpuSplit::LendsToRender()) [[unlikely]] {
+        VideoCommon::GpuSplit::Get().LendRender([&] { Composite(framebuffers); });
+        return;
+    }
+    const Common::Nx2Activity::WorkScope compositing{Common::Nx2Activity::Work::Composite};
     const bool trace = Common::DkbFrameTrace::Enabled();
     const auto entered = trace ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
@@ -313,17 +398,15 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     const HdrPresent output = UpdateHdrPresent();
     frame->color_space = output.color_space;
 
+    // A resize must not change the transfer extent partway through a group of presents.
+    const auto layout = render_window.GetFramebufferLayout();
     scheduler.RequestOutsideRenderPassOperationContext();
-    blit_swapchain.DrawToFrame(device, rasterizer, frame, framebuffers,
-                              render_window.GetFramebufferLayout(),
-                              present_manager.SwapchainImageCount(), output_format.format, output);
+    blit_swapchain.DrawToFrame(device, rasterizer, frame, framebuffers, layout,
+                               present_manager.SwapchainImageCount(), output_format.format, output);
 
 #ifdef HAS_LSFG
-    void(frame_gen.WantedGenerations(present_manager.MaxExtraFrames(),
-                                     present_manager.FreeFrames(),
-                                     present_manager.TakeBlockedTime()));
-
-    frame_gen.Process(device, frame, frame->image_format, GuestExtent(framebuffers));
+    frame_gen.Process(device, frame, frame->image_format, GuestExtent(framebuffers),
+                      present_manager);
 
     const size_t generated_frames = frame_gen.GeneratedFrameCount();
     // Each generated frame keeps the screen for an equal share of the real frame interval. Sent
@@ -338,7 +421,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         generated->color_space = output.color_space;
         generated->present_spacing = spacing;
         generated->game_frame_presents = game_frame_presents;
-        blit_swapchain.PrepareFrame(device, generated, render_window.GetFramebufferLayout());
+        blit_swapchain.PrepareFrame(device, generated, layout);
         frame_gen.GenerateInto(device, generated, generation);
         scheduler.Flush(*generated->render_ready);
         present_manager.Present(generated);
@@ -352,7 +435,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 #ifdef EGLANTINE_STREAMLINE
     {
         const Streamline::FrameGenFrame ended = Streamline::FrameGenEndFrame();
-        const Common::Rectangle<u32>& screen = render_window.GetFramebufferLayout().screen;
+        const Common::Rectangle<u32>& screen = layout.screen;
         frame->frame_gen = Streamline::FrameGenSession();
         frame->frame_gen_frame = ended;
         frame->guest_rect = VkRect2D{
@@ -375,6 +458,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 #endif
 
     gpu.RendererFrameEndNotify();
+    Core::Nx2ProtectStats::ReportIfEnabled();
     rasterizer.TickFrame();
     if (trace) {
         const auto end = std::chrono::steady_clock::now();
@@ -388,7 +472,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
                      "cpu_composite_wall_ms={:.3f} capture_wall_ms={:.3f} "
                      "acquire_frame_wall_ms={:.3f} record_submit_wall_ms={:.3f} "
                      "present_call_wall_ms={:.3f} frame_end_wall_ms={:.3f}",
-                     trace_frame, static_cast<int>(Settings::values.frame_pacing_mode.GetValue()),
+                     trace_frame, static_cast<int>(Settings::HostFramePacingMode()),
                      static_cast<int>(Settings::values.vsync_mode.GetValue()),
                      trace_last_frame == std::chrono::steady_clock::time_point{}
                          ? -1.0 : ms(entered - trace_last_frame),
@@ -400,6 +484,12 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 }
 
 HdrPresent RendererVulkan::UpdateHdrPresent() {
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (nvn_context) {
+        output_format = {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+        return CaptureHdrPresent();
+    }
+#endif
     const auto& monitor = Common::DisplayHdrMonitor::Instance();
     const u64 key = (monitor.Generation() << 8) |
                     (u64{static_cast<u8>(Settings::values.hdr_mode.GetValue())} << 4) |
@@ -514,13 +604,31 @@ void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig> 
     if (!renderer_settings.screenshot_requested) {
         return;
     }
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (nvn_context) {
+        return;
+    }
+#endif
 
     const auto screenshot_layers = Tegra::FilterLayerStack(
         framebuffers, renderer_settings.screenshot_layer_stack, screenshot_layer_scratch);
 
     const auto& layout{renderer_settings.screenshot_framebuffer_layout};
-    const auto dst_buffer = RenderToBuffer(screenshot_layers, layout, VK_FORMAT_B8G8R8A8_UNORM,
-                                           layout.width * layout.height * 4);
+    const u32 max_dim = device.GetPhysical().GetProperties().limits.maxImageDimension2D;
+    if (layout.width == 0 || layout.height == 0 || layout.width > max_dim ||
+        layout.height > max_dim) {
+        LOG_ERROR(Render_Vulkan,
+                  "Screenshot dimensions {}x{} exceed maxImageDimension2D ({}); skipping",
+                  layout.width, layout.height, max_dim);
+        if (renderer_settings.screenshot_failed_callback) {
+            renderer_settings.screenshot_failed_callback();
+        }
+        renderer_settings.screenshot_requested = false;
+        return;
+    }
+    const auto dst_buffer = RenderToBuffer(
+        screenshot_layers, layout, VK_FORMAT_B8G8R8A8_UNORM,
+        static_cast<VkDeviceSize>(layout.width) * static_cast<VkDeviceSize>(layout.height) * 4);
 
     std::memcpy(renderer_settings.screenshot_bits, dst_buffer.Mapped().data(),
                 dst_buffer.Mapped().size());
@@ -529,8 +637,18 @@ void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig> 
 }
 
 std::vector<u8> RendererVulkan::GetAppletCaptureBuffer() {
+    if (VideoCommon::GpuSplit::LendsToRender()) [[unlikely]] {
+        std::vector<u8> lent;
+        VideoCommon::GpuSplit::Get().LendRender([&] { lent = GetAppletCaptureBuffer(); });
+        return lent;
+    }
     using namespace VideoCore::Capture;
 
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (nvn_context && Core::NvnHle::HleRunning()) {
+        return present_manager.CaptureSubmittedFrame();
+    }
+#endif
     std::vector<u8> out(VideoCore::Capture::TiledSize);
 
     if (!applet_frame.image) {

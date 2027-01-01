@@ -4,37 +4,133 @@
 // SPDX-FileCopyrightText: Copyright 2017 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <QInputDialog>
+#include <QAction>
+#include <QFontDatabase>
+#include <QLabel>
+#include <QLineEdit>
 #include <QList>
+#include <QPushButton>
+#include <QStyledItemDelegate>
+#include <QVBoxLayout>
 #include <QtConcurrentRun>
 #include "common/logging.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/internal_network/network_interface.h"
-#include "network/network.h"
-#include "qt_common/config/uisettings.h"
-#include "ui_lobby.h"
-#include "qt_common/game_list/game_list_p.h"
+#include "lichii/game/artwork_image.h"
+#include "lichii/game/common.h"
 #include "lichii/main_window.h"
 #include "lichii/multiplayer/client_room.h"
 #include "lichii/multiplayer/lobby.h"
 #include "lichii/multiplayer/lobby_p.h"
 #include "lichii/multiplayer/message.h"
+#include "lichii/multiplayer/room_layout.h"
 #include "lichii/multiplayer/state.h"
 #include "lichii/multiplayer/validation.h"
+#include "lichii/spotlight/theme.h"
+#include "lichii/spotlight/widgets.h"
+#include "network/network.h"
+#include "qt_common/config/uisettings.h"
+#include "qt_common/game_list/game_list_p.h"
+#include "ui_lobby.h"
 #ifdef ENABLE_WEB_SERVICE
 #include "web_service/web_backend.h"
 #endif
 
-Lobby::Lobby(QWidget* parent, QStandardItemModel* list,
-             std::shared_ptr<Core::AnnounceMultiplayerSession> session, Core::System& system_)
-    : QDialog(parent, Qt::WindowTitleHint | Qt::WindowCloseButtonHint | Qt::WindowSystemMenuHint),
-      ui(std::make_unique<Ui::Lobby>()), announce_multiplayer_session(session), system{system_} {
-    ui->setupUi(this);
+namespace {
 
-    // setup the watcher for background connections
-    watcher = new QFutureWatcher<void>;
+class RoomDelegate final : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+
+    QSize sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const override {
+        auto size = QStyledItemDelegate::sizeHint(option, index);
+        if (Spotlight::IsBigPictureActive() && !index.parent().isValid()) {
+            size.setHeight(
+                option.widget->width() < 540 ? 56 : qMax(40, option.fontMetrics.height() * 2));
+        }
+        return size;
+    }
+
+protected:
+    void initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const override {
+        QStyledItemDelegate::initStyleOption(option, index);
+        option->displayAlignment = Qt::AlignLeft | Qt::AlignVCenter;
+        QColor color = Spotlight::Color::TextSoft();
+        if (Spotlight::IsBigPictureActive()) {
+            const bool primary = !index.parent().isValid() && index.column() <= Column::ROOM_NAME;
+            option->font.setWeight(primary ? QFont::DemiBold : QFont::Normal);
+            option->palette.setColor(QPalette::Text, primary ? Spotlight::Color::Text() : color);
+            option->decorationPosition = QStyleOptionViewItem::Right;
+            if (!index.parent().isValid() && index.column() == Column::GAME_NAME) {
+                option->icon = {};
+                if (option->widget->width() < 540) {
+                    const auto room = index.siblingAtColumn(Column::ROOM_NAME);
+                    option->icon = room.data(Qt::DecorationRole).value<QIcon>();
+                    option->text = QStringLiteral("%1 · %2\n%3 · %4")
+                                       .arg(room.data().toString(),
+                                            index.siblingAtColumn(Column::MEMBER).data().toString(),
+                                            option->text,
+                                            index.siblingAtColumn(Column::HOST).data().toString());
+                }
+            }
+            return;
+        }
+        if (index.parent().isValid()) {
+            option->font = Spotlight::Font(13, 400);
+            option->palette.setColor(QPalette::Text, color);
+            option->palette.setColor(QPalette::HighlightedText, color);
+            return;
+        }
+        switch (index.column()) {
+        case Column::GAME_NAME:
+            option->font = Spotlight::Font(12, 500);
+            option->decorationSize = {28, 28};
+            color = Spotlight::Color::Text();
+            break;
+        case Column::ROOM_NAME:
+            option->font = Spotlight::Font(14, 600);
+            option->decorationPosition = QStyleOptionViewItem::Right;
+            option->decorationSize = {15, 15};
+            color = Spotlight::Color::Text();
+            break;
+        case Column::MEMBER:
+            option->font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+            option->font.setPixelSize(12);
+            break;
+        default:
+            option->font = Spotlight::Font(13, 400);
+            break;
+        }
+        option->palette.setColor(QPalette::Text, color);
+        option->palette.setColor(QPalette::HighlightedText, color);
+    }
+};
+
+} // namespace
+
+Lobby::Lobby(QWidget* parent, QStandardItemModel* list,
+             std::shared_ptr<Core::AnnounceMultiplayerSession> session, Core::System& system_,
+             Multiplayer::RoomJoin& room_join_)
+    : Spotlight::Dialog(parent), ui(std::make_unique<Ui::Lobby>()),
+      announce_multiplayer_session(session), room_join{room_join_}, system{system_} {
+    ui->setupUi(this);
+    SetIcon(u"users", Spotlight::Color::Success());
+    resize(724, 638);
+    for (auto* label : {ui->label, ui->label_2}) {
+        label->setFont(Spotlight::Font(13, 600));
+        Spotlight::SetTextColor(label, Spotlight::Color::TextSecondary());
+    }
+    search_icon = ui->search->addAction(
+        Spotlight::Icon(u"magnifying-glass", Spotlight::Color::TextSecondary(), 16),
+        QLineEdit::LeadingPosition);
+    search_inset = new QAction(ui->search);
+    search_inset->setEnabled(false);
+    ui->refresh_list->setProperty("kind", QStringLiteral("primary"));
+    UpdateRefreshIcon();
+    ui->refresh_list->setMinimumHeight(40);
+    ui->room_list->setObjectName(QStringLiteral("LobbyRooms"));
 
     model = new QStandardItemModel(ui->room_list);
 
@@ -48,9 +144,11 @@ Lobby::Lobby(QWidget* parent, QStandardItemModel* list,
     proxy->setFilterCaseSensitivity(Qt::CaseInsensitive);
     proxy->setSortLocaleAware(true);
     ui->room_list->setModel(proxy);
-    ui->room_list->header()->setSectionResizeMode(QHeaderView::Interactive);
-    ui->room_list->header()->stretchLastSection();
-    ui->room_list->setAlternatingRowColors(true);
+    ResetModel();
+    ui->room_list->setItemDelegate(new RoomDelegate(this));
+    ui->room_list->setIconSize({28, 28});
+    ui->room_list->header()->setStretchLastSection(false);
+    ui->room_list->header()->setFont(Spotlight::Font(13, 600));
     ui->room_list->setSelectionMode(QHeaderView::SingleSelection);
     ui->room_list->setSelectionBehavior(QHeaderView::SelectRows);
     ui->room_list->setVerticalScrollMode(QHeaderView::ScrollPerPixel);
@@ -82,7 +180,16 @@ Lobby::Lobby(QWidget* parent, QStandardItemModel* list,
     connect(ui->games_owned, &QCheckBox::toggled, proxy, &LobbyFilterProxyModel::SetFilterOwned);
     connect(ui->hide_empty, &QCheckBox::toggled, proxy, &LobbyFilterProxyModel::SetFilterEmpty);
     connect(ui->hide_full, &QCheckBox::toggled, proxy, &LobbyFilterProxyModel::SetFilterFull);
-    connect(ui->room_list, &QTreeView::doubleClicked, this, &Lobby::OnJoinRoom);
+    connect(ui->room_list, &QTreeView::doubleClicked, this, [this](const QModelIndex& index) {
+        if (!room_form) {
+            OnJoinRoom(index);
+        }
+    });
+    connect(ui->room_list, &QTreeView::activated, this, [this](const QModelIndex& index) {
+        if (room_form) {
+            OnJoinRoom(index);
+        }
+    });
     connect(ui->room_list, &QTreeView::clicked, this, &Lobby::OnExpandRoom);
 
     // Actions
@@ -99,14 +206,53 @@ Lobby::Lobby(QWidget* parent, QStandardItemModel* list,
 
 Lobby::~Lobby() = default;
 
-void Lobby::UpdateGameList(QStandardItemModel* list) {
-    game_list->clear();
-    for (int i = 0; i < list->rowCount(); i++) {
-        auto parent = list->item(i, 0);
-        for (int j = 0; j < parent->rowCount(); j++) {
-            game_list->appendRow(parent->child(j)->clone());
-        }
+void Lobby::PrepareForShow() {
+    if (room_form) {
+        room_form.reset();
+        ui->room_list->setHeaderHidden(false);
+        ui->room_list->setMinimumHeight(0);
+        ui->room_list->setFont(font());
+        ui->room_list->header()->setFont(Spotlight::Font(13, 600));
+        ui->refresh_list->setProperty("kind", QStringLiteral("primary"));
+        ui->search->removeAction(search_inset);
+        UpdateRefreshIcon();
+        SetIcon(u"users", Spotlight::Color::Success());
     }
+    if (!Spotlight::IsBigPictureActive()) {
+        return;
+    }
+    const Multiplayer::RoomMetrics metrics(parentWidget()->window()->size());
+    SetIcon(u"globe", Spotlight::Color::Accent());
+    room_form = std::make_unique<Multiplayer::RoomForm>(this, metrics, 1500, 1000);
+    room_form->Field(0, 0, 2, ui->label, ui->nickname);
+    room_form->grid->addWidget(room_form->Take(ui->label_2), 1, 0, 1, 2);
+    auto* filters =
+        new QBoxLayout(metrics.Phone() ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+    filters->setSpacing(metrics.Pixels(18, 12, 6));
+    filters->addWidget(room_form->Take(ui->search), 1);
+    for (auto* box : {ui->games_owned, ui->hide_empty, ui->hide_full}) {
+        filters->addWidget(room_form->Take(box));
+    }
+    room_form->grid->addLayout(filters, 2, 0, 1, 2);
+    room_form->grid->addWidget(room_form->Take(ui->room_list), 3, 0, 1, 2);
+    room_form->grid->setRowStretch(3, 1);
+    ui->room_list->setHeaderHidden(metrics.Phone());
+    ui->room_list->setMinimumHeight(metrics.Pixels(226, 192, 236));
+    ui->room_list->setFont(Spotlight::Font(metrics.Text()));
+    ui->room_list->header()->setFont(Spotlight::Font(metrics.Pixels(17, 12, 12), 600));
+    ui->refresh_list->setProperty("kind", QStringLiteral("secondary"));
+    // An empty action first moves the icon clear of the round end the field has here.
+    ui->search->removeAction(search_icon);
+    ui->search->addAction(search_inset, QLineEdit::LeadingPosition);
+    ui->search->addAction(search_icon, QLineEdit::LeadingPosition);
+    UpdateRefreshIcon();
+    room_form->buttons->addWidget(room_form->Take(ui->refresh_list));
+    room_form->Finish(metrics);
+    ui->room_list->setFocus();
+}
+
+void Lobby::UpdateGameList(QStandardItemModel* list) {
+    Lichii::CopyLibraryGames(*game_list, *list);
     if (proxy)
         proxy->UpdateGameList(game_list);
     ui->room_list->sortByColumn(Column::GAME_NAME, Qt::AscendingOrder);
@@ -117,11 +263,42 @@ void Lobby::RetranslateUi() {
 }
 
 QString Lobby::PasswordPrompt() {
-    bool ok;
-    const QString text =
-        QInputDialog::getText(this, tr("Password Required to Join"), tr("Password:"),
-                              QLineEdit::Password, QString(), &ok);
-    return ok ? text : QString();
+    Spotlight::Dialog prompt(this);
+    prompt.setWindowTitle(tr("Password Required to Join"));
+    prompt.SetIcon(u"lock-simple", Spotlight::Color::Accent());
+    if (room_form) {
+        const Multiplayer::RoomMetrics metrics(parentWidget()->window()->size());
+        prompt.SetBigPictureCardWidth(metrics.Pixels(1000, 620, width()));
+        metrics.Style(&prompt);
+    } else {
+        prompt.setFixedWidth(472);
+    }
+    auto* layout = new QVBoxLayout(&prompt);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(8);
+    auto* label = new QLabel(tr("Password:"), &prompt);
+    label->setFont(Spotlight::Font(13, 600));
+    Spotlight::SetTextColor(label, Spotlight::Color::TextSecondary());
+    auto* password = new QLineEdit(&prompt);
+    password->setEchoMode(QLineEdit::Password);
+    label->setBuddy(password);
+    layout->addWidget(label);
+    layout->addWidget(password);
+    auto* buttons = new QHBoxLayout;
+    buttons->setContentsMargins(0, 18, 0, 0);
+    buttons->setSpacing(10);
+    buttons->addStretch(1);
+    auto* cancel = new QPushButton(tr("Cancel"), &prompt);
+    auto* ok = new QPushButton(tr("OK"), &prompt);
+    ok->setProperty("kind", QStringLiteral("primary"));
+    ok->setDefault(true);
+    buttons->addWidget(cancel);
+    buttons->addWidget(ok);
+    layout->addLayout(buttons);
+    connect(cancel, &QPushButton::clicked, &prompt, &QDialog::reject);
+    connect(ok, &QPushButton::clicked, &prompt, &QDialog::accept);
+    password->setFocus();
+    return prompt.exec() == QDialog::Accepted ? password->text() : QString();
 }
 
 void Lobby::OnExpandRoom(const QModelIndex& index) {
@@ -130,11 +307,9 @@ void Lobby::OnExpandRoom(const QModelIndex& index) {
 }
 
 void Lobby::OnJoinRoom(const QModelIndex& source) {
-    if (!Network::GetSelectedNetworkInterface()) {
-        LOG_INFO(WebService, "Automatically selected network interface for room network.");
-        Network::SelectFirstNetworkInterface();
+    if (room_join.Busy()) {
+        return;
     }
-
     if (!Network::GetSelectedNetworkInterface()) {
         NetworkMessage::ErrorManager::ShowError(
             NetworkMessage::ErrorManager::NO_INTERFACE_SELECTED);
@@ -185,7 +360,7 @@ void Lobby::OnJoinRoom(const QModelIndex& source) {
         proxy->data(connection_index, LobbyItemHost::HostVerifyUIDRole).toString().toStdString();
 
     // attempt to connect in a different thread
-    QFuture<void> f = QtConcurrent::run([nickname, ip, port, password, verify_uid] {
+    auto join = [nickname, ip, port, password, verify_uid](QPromise<void>& promise) {
         std::string token;
 #ifdef ENABLE_WEB_SERVICE
         if (!Settings::values.eden_username.GetValue().empty() &&
@@ -201,14 +376,17 @@ void Lobby::OnJoinRoom(const QModelIndex& source) {
             }
         }
 #endif
+        if (promise.isCanceled()) {
+            return;
+        }
         if (auto room_member = Network::GetRoomMember().lock()) {
             room_member->Join(nickname, ip.c_str(), port, 0, Network::NoPreferredIP, password,
                               token);
         }
-    });
-    watcher->setFuture(f);
-
-    // TODO(jroweboy): disable widgets and display a connecting while we wait
+    };
+    if (!room_join.Start(std::move(join))) {
+        return;
+    }
 
     // Save settings
     UISettings::values.multiplayer_nickname = ui->nickname->text().toStdString();
@@ -230,6 +408,28 @@ void Lobby::ResetModel() {
     model->setHeaderData(Column::ROOM_NAME, Qt::Horizontal, tr("Room Name"), Qt::DisplayRole);
     model->setHeaderData(Column::GAME_NAME, Qt::Horizontal, tr("Preferred Game"), Qt::DisplayRole);
     model->setHeaderData(Column::HOST, Qt::Horizontal, tr("Host"), Qt::DisplayRole);
+    auto* header = ui->room_list->header();
+    const bool compact = room_form && ui->room_list->isHeaderHidden();
+    for (int column = 1; column < Column::TOTAL; ++column) {
+        ui->room_list->setColumnHidden(column, compact);
+    }
+    if (room_form) {
+        header->setSectionResizeMode(QHeaderView::Stretch);
+        if (!compact) {
+            header->setSectionResizeMode(Column::MEMBER, QHeaderView::ResizeToContents);
+        }
+        return;
+    }
+    header->setSectionResizeMode(QHeaderView::Interactive);
+    header->setSectionResizeMode(Column::ROOM_NAME, QHeaderView::Stretch);
+    header->resizeSection(Column::GAME_NAME, 236);
+    header->resizeSection(Column::MEMBER, 74);
+    header->resizeSection(Column::HOST, 110);
+}
+
+void Lobby::UpdateRefreshIcon() {
+    const QColor ink = room_form ? Spotlight::Color::Text() : Spotlight::Color::OnAccent();
+    ui->refresh_list->setIcon(Spotlight::Icon(u"arrow-clockwise", ink, 16));
 }
 
 void Lobby::RefreshLobby() {
@@ -237,6 +437,8 @@ void Lobby::RefreshLobby() {
         ResetModel();
         ui->refresh_list->setEnabled(false);
         ui->refresh_list->setText(tr("Refreshing"));
+        ui->refresh_list->setIcon(
+            Spotlight::Icon(u"circle-notch", Spotlight::Color::TextMuted(), 16));
         room_list_watcher.setFuture(
             QtConcurrent::run([session]() { return session->GetRoomList(); }));
     } else {
@@ -248,13 +450,15 @@ void Lobby::OnRefreshLobby() {
     AnnounceMultiplayerRoom::RoomList new_room_list = room_list_watcher.result();
     for (auto room : new_room_list) {
         // find the icon for the game if this person owns that game.
-        QPixmap smdh_icon;
+        QIcon game_icon;
         for (int r = 0; r < game_list->rowCount(); ++r) {
             auto index = game_list->index(r, 0);
             auto game_id = game_list->data(index, GameListItemPath::ProgramIdRole).toULongLong();
 
             if (game_id != 0 && room.information.preferred_game.id == game_id) {
-                smdh_icon = game_list->data(index, Qt::DecorationRole).value<QPixmap>();
+                game_icon =
+                    ArtworkImage::Icon(index.data(Qt::DecorationRole).value<QPixmap>(), 32, 6);
+                break;
             }
         }
 
@@ -269,7 +473,7 @@ void Lobby::OnRefreshLobby() {
 
         auto first_item = new LobbyItemGame(
             room.information.preferred_game.id,
-            QString::fromStdString(room.information.preferred_game.name), smdh_icon);
+            QString::fromStdString(room.information.preferred_game.name), game_icon);
         auto row = QList<QStandardItem*>({
             first_item,
             new LobbyItemName(room.has_password, QString::fromStdString(room.information.name)),
@@ -291,23 +495,18 @@ void Lobby::OnRefreshLobby() {
         }
     }
 
-    // Re-enable the refresh button and resize the columns
+    // Re-enable the refresh button
     ui->refresh_list->setEnabled(true);
-    ui->refresh_list->setText(tr("Refresh List"));
-    ui->room_list->header()->stretchLastSection();
-    for (int i = 0; i < Column::TOTAL - 1; ++i) {
-        ui->room_list->resizeColumnToContents(i);
-    }
+    ui->refresh_list->setText(room_form ? tr("Refresh Lobby") : tr("Refresh List"));
+    UpdateRefreshIcon();
 
     // Set the member list child items to span all columns
-    for (int i = 0; i < proxy->rowCount(); i++) {
-        auto parent = model->item(i, 0);
-        for (int j = 0; j < parent->rowCount(); j++) {
-            ui->room_list->setFirstColumnSpanned(j, proxy->index(i, 0), true);
-        }
-    }
+    SpanLobbyRows(*ui->room_list, *proxy, *model);
 
     ui->room_list->sortByColumn(Column::GAME_NAME, Qt::AscendingOrder);
+    if (room_form && proxy->rowCount() && !ui->room_list->currentIndex().isValid()) {
+        ui->room_list->setCurrentIndex(proxy->index(0, 0));
+    }
 }
 
 std::string Lobby::GetProfileUsername() {

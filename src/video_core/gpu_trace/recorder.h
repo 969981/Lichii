@@ -31,7 +31,13 @@ inline std::atomic<bool> g_requested{false};
 /// While a recording runs (from its snapshot): the Note* hooks record.
 inline std::atomic<bool> g_recording{false};
 /// EDEN_NX2_GPU_TRACE=<dir>: a recording starts when <dir>/record.now appears.
-inline const bool g_file_trigger = std::getenv("EDEN_NX2_GPU_TRACE") != nullptr;
+inline bool g_file_trigger = std::getenv("EDEN_NX2_GPU_TRACE") != nullptr;
+
+/// Called by VideoCore::CreateGPU: static initialization runs before the frontend loads
+/// nx2_switches.txt, so a switch set only there takes effect from that point on.
+inline void ReadSwitch() {
+    g_file_trigger = std::getenv("EDEN_NX2_GPU_TRACE") != nullptr;
+}
 
 struct RecordOptions {
     std::filesystem::path path;
@@ -59,7 +65,13 @@ struct RecorderStatus {
 [[nodiscard]] RecorderStatus GetRecorderStatus();
 
 /// The guest CPU wrote [pointer, pointer + size) of guest physical memory. Call after the store.
-void NoteCpuWrite(const u8* pointer, size_t size);
+void NoteCpuWriteSlow(const u8* pointer, size_t size);
+inline void NoteCpuWrite(const u8* pointer, size_t size) {
+    if (!g_recording.load(std::memory_order_relaxed) || size == 0) [[likely]] {
+        return;
+    }
+    NoteCpuWriteSlow(pointer, size);
+}
 /// The same, by device address, after a service wrote the range (GPU::InvalidateRegion).
 void NoteDeviceWrite(DAddr address, u64 size);
 

@@ -27,6 +27,16 @@ TEST_CASE("Ampere captured bindless formatted surfaces preserve operands", "[vid
                   0xeb20018a00f70004ULL},
              Case{{{0x0000799c, 0x8000000c, 0x00100f07, 0x0041e200}},
                   0xeb20038800f7000cULL},
+             // A non-contiguous channel mask reaches SUST as the same nibble.
+             Case{{{0x0200799c, 0x60000004, 0x00100500, 0x004fe200}},
+                  0xeb20000600570204ULL},
+             // Cyberpunk 2077 compute (#1084): .BUFFER loads and stores, one coordinate.
+             Case{{{0x01017998, 0x20000000, 0x001e0100, 0x004f6200}},
+                  0xeb00000200170101ULL},
+             Case{{{0x0000799c, 0x20000008, 0x00100f23, 0x0101e400}},
+                  0xeb20118200f70008ULL},
+             Case{{{0x0100799c, 0x20000010, 0x00100f00, 0x0041e200}},
+                  0xeb20000200f70110ULL},
          }) {
         const auto lowered = LowerToMaxwell(std::array{test.instruction, Exit});
         INFO(lowered.error);
@@ -34,6 +44,76 @@ TEST_CASE("Ampere captured bindless formatted surfaces preserve operands", "[vid
         REQUIRE(lowered.instructions.size() == 2);
         REQUIRE(lowered.instructions.front() == test.expected);
         REQUIRE(lowered.required_texture_buffer == ~0U);
+    }
+}
+
+TEST_CASE("Ampere register-handle surface atomics and reductions", "[video_core][ampere]") {
+    struct Case {
+        Instruction instruction;
+        u64 expected;
+    };
+    // Cyberpunk 2077 compute (#1084): SUATOM.D.BUFFER.ADD (0x394) and SURED.D.BUFFER.ADD
+    // (0x3a0), the handle in R2 and R4; Maxwell SUATOM marks the handle with bit 54, SURED
+    // clears its bound bit 51.
+    for (const auto& test : std::array{
+             Case{{{0x0b050394, 0x20000005, 0x001ee002, 0x010ee200}}, 0xea40010200500b05ULL},
+             Case{{{0x0a0013a0, 0x20000009, 0x0010e004, 0x0041e200}}, 0xeb40020200010a09ULL},
+         }) {
+        const auto lowered = LowerToMaxwell(std::array{test.instruction, Exit});
+        INFO(lowered.error);
+        REQUIRE(lowered);
+        REQUIRE(lowered.instructions.size() == 2);
+        REQUIRE(lowered.instructions.front() == test.expected);
+        REQUIRE(lowered.required_texture_buffer == ~0U);
+
+        auto bound_field = test.instruction;
+        bound_field.words[1] |= 1U << 22;
+        REQUIRE_FALSE(LowerToMaxwell(std::array{bound_field, Exit}));
+        auto scratch_handle = test.instruction;
+        scratch_handle.words[2] = (scratch_handle.words[2] & ~0xffU) | 250U;
+        REQUIRE_FALSE(LowerToMaxwell(std::array{scratch_handle, Exit}));
+    }
+}
+
+TEST_CASE("Ampere formatted surface stores take their handle from a uniform register",
+          "[video_core][ampere]") {
+    struct Case {
+        Instruction instruction;
+        u64 expected;
+    };
+    // Stellar Blade compute; UR6 is R222 and UR10 is R226.
+    for (const auto& test : std::array{
+             // @P0 SUST.P.3D.IGN [R0], R4, UR10
+             Case{{{0x00000f9b, 0xa0000a04, 0x08100f00, 0x0001e200}},
+                  0xeb20000a00f00004ULL | (u64{226} << 39)},
+             // SUST.P.1D_BUFFER.IGN [R10], R4, UR6
+             Case{{{0x0a007f9b, 0x20000604, 0x08100f00, 0x0041e200}},
+                  0xeb20000200f70a04ULL | (u64{222} << 39)},
+             // SUST.P.1D_BUFFER.IGN [R18], R12, UR6
+             Case{{{0x12007f9b, 0x2000060c, 0x08100f00, 0x004fe200}},
+                  0xeb20000200f7120cULL | (u64{222} << 39)},
+         }) {
+        const auto lowered = LowerToMaxwell(std::array{test.instruction, Exit});
+        INFO(lowered.error);
+        REQUIRE(lowered);
+        REQUIRE(lowered.instructions.size() == 2);
+        REQUIRE(lowered.instructions.front() == test.expected);
+        REQUIRE(lowered.required_texture_buffer == ~0U);
+
+        for (const auto& [word, bit] : std::array{
+                 std::pair{0U, 16U}, std::pair{1U, 14U}, std::pair{1U, 28U}, std::pair{2U, 0U},
+                 std::pair{2U, 12U}, std::pair{2U, 20U}, std::pair{2U, 27U}}) {
+            CAPTURE(word, bit);
+            auto invalid = test.instruction;
+            invalid.words[word] ^= 1U << bit;
+            CHECK_FALSE(LowerToMaxwell(std::array{invalid, Exit}));
+        }
+        auto no_channels = test.instruction;
+        no_channels.words[2] &= ~0xf00U;
+        CHECK_FALSE(LowerToMaxwell(std::array{no_channels, Exit}));
+        auto data_in_uniforms = test.instruction;
+        data_in_uniforms.words[1] = (data_in_uniforms.words[1] & ~0xffU) | 214U;
+        CHECK_FALSE(LowerToMaxwell(std::array{data_in_uniforms, Exit}));
     }
 }
 
@@ -79,9 +159,6 @@ TEST_CASE("Ampere bindless surfaces reject unsupported fields", "[video_core][am
     auto store_destination = Store;
     store_destination.words[0] |= 1U << 16;
     REQUIRE_FALSE(LowerToMaxwell(std::array{store_destination, Exit}));
-    auto store_mask = Store;
-    store_mask.words[2] = (store_mask.words[2] & ~0xf00U) | 0x500U;
-    REQUIRE_FALSE(LowerToMaxwell(std::array{store_mask, Exit}));
     auto store_scratch = Store;
     store_scratch.words[1] = (store_scratch.words[1] & ~0xffU) | 244U;
     REQUIRE_FALSE(LowerToMaxwell(std::array{store_scratch, Exit}));

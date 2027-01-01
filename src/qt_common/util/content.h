@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <functional>
 #include <QObject>
 #include "common/common_types.h"
 #include "frontend_common/data_manager.h"
@@ -10,9 +11,6 @@
 #include "qt_common/qt_string_lookup.h"
 
 namespace QtCommon::Content {
-
-//
-bool CheckGameFirmware(u64 program_id);
 
 enum class FirmwareInstallResult {
     Success,
@@ -35,6 +33,10 @@ inline const QString GetKeyInstallResultString(FirmwareManager::KeyInstallResult
     return LOOKUP_ENUM(result, KeyInstallSuccess);
 }
 
+/// Stops the game list scan and waits for it, returning a callback that resumes the scan when it
+/// was running. Set by the frontend while its game list exists.
+void SetScanPause(std::function<std::function<void()>()> pause);
+
 void InstallFirmware(const QString& location, bool recursive);
 QString UnzipFirmwareToTmp(const QString& location);
 
@@ -43,7 +45,7 @@ void InstallFirmware();
 void InstallFirmwareZip();
 
 // Keys //
-void InstallKeys();
+bool InstallKeys();
 
 // Content //
 void VerifyGameContents(const std::string& game_path);
@@ -59,6 +61,4 @@ void ImportDataDir(FrontendCommon::DataManager::DataDir dir, const std::string& 
 // Loader //
 void configureFilesystemProvider(const std::string& filepath);
 
-// Profiles //
-void FixProfiles();
 } // namespace QtCommon::Content

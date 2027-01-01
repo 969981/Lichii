@@ -33,8 +33,12 @@ namespace Dynarmic::Backend::X64 {
 
 using namespace Xbyak::util;
 
-EmitContext::EmitContext(RegAlloc& reg_alloc, IR::Block& block, boost::container::stable_vector<Xbyak::Label>& shared_labels)
-    : reg_alloc(reg_alloc)
+EmitContext::EmitContext(RegAlloc& reg_alloc, IR::Block& block, LabelPool& shared_labels,
+                         std::vector<DeferredEmit>& deferred_emits,
+                         std::vector<DeferredEmit>& far_deferred_emits)
+    : deferred_emits(deferred_emits)
+    , far_deferred_emits(far_deferred_emits)
+    , reg_alloc(reg_alloc)
     , block(block)
     , shared_labels(shared_labels)
 {}
@@ -43,6 +47,10 @@ EmitContext::~EmitContext() = default;
 
 EmitX64::EmitX64(BlockOfCode& code)
         : code(code) {
+    block_descriptors.reserve(8192);
+    patch_information.reserve(8192);
+    deferred_emits.reserve(32);
+    far_deferred_emits.reserve(32);
     exception_handler.Register(code);
 }
 
@@ -63,15 +71,155 @@ void EmitX64::EmitInvalid(EmitContext&, IR::Inst* inst) {
 void EmitX64::EmitVoid(EmitContext&, IR::Inst*) {
 }
 
-bool IsZeroExtendedU32Producer(const IR::Inst* inst) noexcept {
+bool IsZeroExtendedU8Producer(IR::Inst* inst) noexcept {
     switch (inst->GetOpcode()) {
+    case IR::Opcode::A64ReadMemory8:
+    case IR::Opcode::A64AtomicAdd8:
+    case IR::Opcode::A64AtomicSwap8:
+    case IR::Opcode::A64AtomicCas8:
+    case IR::Opcode::ZeroExtendByteToWord:
+    case IR::Opcode::ZeroExtendByteToLong:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsZeroExtendedU16Producer(IR::Inst* inst) noexcept {
+    if (IsZeroExtendedU8Producer(inst)) {
+        return true;
+    }
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::A64ReadMemory16:
+    case IR::Opcode::A64AtomicAdd16:
+    case IR::Opcode::A64AtomicSwap16:
+    case IR::Opcode::A64AtomicCas16:
+    case IR::Opcode::ZeroExtendHalfToWord:
+    case IR::Opcode::ZeroExtendHalfToLong:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsZeroExtendedU32Producer(IR::Inst* inst, bool extended) noexcept {
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::A64AtomicAdd8:
+    case IR::Opcode::A64AtomicAdd16:
+    case IR::Opcode::A64AtomicAdd32:
+    case IR::Opcode::A64AtomicSwap8:
+    case IR::Opcode::A64AtomicSwap16:
+    case IR::Opcode::A64AtomicSwap32:
+    case IR::Opcode::A64AtomicCas8:
+    case IR::Opcode::A64AtomicCas16:
+        return extended;
     case IR::Opcode::A64GetW:              // mov r32, [mem]
+    case IR::Opcode::A64ReadMemory8:       // movzx r32, byte [mem]
+    case IR::Opcode::A64ReadMemory16:      // movzx r32, word [mem]
     case IR::Opcode::A64ReadMemory32:      // mov r32, [mem]; the fallbacks zero-extend
     case IR::Opcode::LeastSignificantWord: // mov r32, r32
     case IR::Opcode::Add32:                // add/adc/lea r32
     case IR::Opcode::Sub32:                // sub/sbb/add/lea r32
+    case IR::Opcode::Mul32:                // imul r32
+    case IR::Opcode::And32:                // and r32
+    case IR::Opcode::AndNot32:             // andn / not+and r32
+    case IR::Opcode::Or32:                 // or r32
+    case IR::Opcode::Eor32:                // xor r32
+    case IR::Opcode::Not32:                // not r32
+    case IR::Opcode::LogicalShiftLeft32:
+    case IR::Opcode::LogicalShiftRight32:
+    case IR::Opcode::ArithmeticShiftRight32:
+        return inst->GetAssociatedPseudoOperation(IR::Opcode::GetCarryFromOp) == nullptr;
+    case IR::Opcode::ZeroExtendByteToWord: // movzx r32, r8
+    case IR::Opcode::ZeroExtendHalfToWord: // movzx r32, r16
+    case IR::Opcode::ByteReverseWord:      // bswap r32
     case IR::Opcode::ConditionalSelect32:  // cmovcc r32 always clears the upper half
         return true;
+    default:
+        return false;
+    }
+}
+
+bool HasZeroUpper96BitsInXmm(const IR::Inst* inst, bool allow_dn0_fp, int depth) noexcept {
+    if (!inst || depth > 4) {
+        return false;
+    }
+    using enum IR::Opcode;
+    switch (inst->GetOpcode()) {
+    case A64GetS:
+    case A64ReadMemory32:
+    case ZeroExtendWordToLong:
+    case FPAbs32:
+    case ZeroVector:
+        return true;
+    case VectorGetElement32: {
+        const u8 idx = inst->GetArg(1).GetU8();
+        if (idx != 0) {
+            return allow_dn0_fp;  // vinsertps (idx << 6) | 0x0E zeroes upper 96 bits when kept in XMM.
+        }
+        const auto vec = inst->GetArg(0);
+        return !vec.IsImmediate() && HasZeroUpper96BitsInXmm(vec.GetInst(), allow_dn0_fp, depth + 1);
+    }
+    case ZeroExtendLongToQuad: {
+        const auto src = inst->GetArg(0);
+        return !src.IsImmediate() && HasZeroUpper96BitsInXmm(src.GetInst(), allow_dn0_fp, depth + 1);
+    }
+    case FPNeg32: {
+        const auto src = inst->GetArg(0);
+        return !src.IsImmediate() && HasZeroUpper96BitsInXmm(src.GetInst(), allow_dn0_fp, depth + 1);
+    }
+    case FPAdd32:
+    case FPSub32:
+    case FPMul32:
+    case FPDiv32: {
+        if (!allow_dn0_fp) {
+            return false;
+        }
+        const auto op1 = inst->GetArg(0);
+        return !op1.IsImmediate() && HasZeroUpper96BitsInXmm(op1.GetInst(), allow_dn0_fp, depth + 1);
+    }
+    default:
+        return false;
+    }
+}
+
+bool HasZeroUpper64BitsInXmm(const IR::Inst* inst, bool allow_dn0_fp, int depth) noexcept {
+    if (!inst || depth > 4) {
+        return false;
+    }
+    if (HasZeroUpper96BitsInXmm(inst, allow_dn0_fp, depth)) {
+        return true;
+    }
+    using enum IR::Opcode;
+    switch (inst->GetOpcode()) {
+    case A64GetD:
+    case A64ReadMemory64:
+    case ZeroExtendLongToQuad:
+    case VectorZeroUpper:
+    case FPAbs64:
+        return true;
+    case VectorGetElement64: {
+        const u8 idx = inst->GetArg(1).GetU8();
+        if (idx != 0) {
+            return allow_dn0_fp;  // vpsrldq 8 zeroes upper 64 bits when kept in XMM.
+        }
+        const auto vec = inst->GetArg(0);
+        return !vec.IsImmediate() && HasZeroUpper64BitsInXmm(vec.GetInst(), allow_dn0_fp, depth + 1);
+    }
+    case FPNeg64: {
+        const auto src = inst->GetArg(0);
+        return !src.IsImmediate() && HasZeroUpper64BitsInXmm(src.GetInst(), allow_dn0_fp, depth + 1);
+    }
+    case FPAdd64:
+    case FPSub64:
+    case FPMul64:
+    case FPDiv64: {
+        if (!allow_dn0_fp) {
+            return false;
+        }
+        const auto op1 = inst->GetArg(0);
+        return !op1.IsImmediate() && HasZeroUpper64BitsInXmm(op1.GetInst(), allow_dn0_fp, depth + 1);
+    }
     default:
         return false;
     }
@@ -88,16 +236,11 @@ void EmitX64::EmitBreakpoint(EmitContext&, IR::Inst*) {
     code.int3();
 }
 
-constexpr bool IsWithin2G(uintptr_t ref, uintptr_t target) {
-    const u64 distance = target - (ref + 5);
-    return !(distance >= 0x8000'0000ULL && distance <= ~0x8000'0000ULL);
-}
-
 void EmitX64::EmitCallHostFunction(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ctx.reg_alloc.HostCall(code, nullptr, args[1], args[2], args[3]);
     auto target = args[0].GetImmediateU64();
-    if (IsWithin2G(uintptr_t(code.getCurr()), target)) {
+    if (::Common::X64::IsWithin2G(uintptr_t(code.getCurr()), target)) {
         auto const f = std::bit_cast<void(*)(void)>(target);
         code.call(f);
     } else {
@@ -114,18 +257,18 @@ void EmitX64::PushRSBHelper(Xbyak::Reg64 loc_desc_reg, Xbyak::Reg64 index_reg, I
                                 ? iter->second.entrypoint
                                 : code.GetReturnFromRunCodeAddress();
 
-    code.mov(index_reg.cvt32(), dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_rsb_ptr]);
+    code.mov(index_reg.cvt32(), dword[code.JIT_STATE + code.GetJitStateInfo().offsetof_rsb_ptr]);
     code.mov(loc_desc_reg, target.Value());
     AddPatchLocation(target, PatchKind::MovRcx);
     EmitPatchMovRcx(target_code_ptr);
-    code.mov(qword[code.ABI_JIT_PTR + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_location_descriptors], loc_desc_reg);
-    code.mov(qword[code.ABI_JIT_PTR + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_codeptrs], rcx);
+    code.mov(qword[code.JIT_STATE + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_location_descriptors], loc_desc_reg);
+    code.mov(qword[code.JIT_STATE + index_reg * 8 + code.GetJitStateInfo().offsetof_rsb_codeptrs], rcx);
     // Byte size hack
     DEBUG_ASSERT(code.GetJitStateInfo().rsb_ptr_mask <= 0xFF);
     code.add(index_reg.cvt32(), 1); //flags trashed, 1 single byte, haswell doesn't care
     code.and_(index_reg.cvt32(), u32(code.GetJitStateInfo().rsb_ptr_mask)); //trashes flags
     // Results ready and sort by least needed: give OOO some break
-    code.mov(dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_rsb_ptr], index_reg.cvt32());
+    code.mov(dword[code.JIT_STATE + code.GetJitStateInfo().offsetof_rsb_ptr], index_reg.cvt32());
 }
 
 #ifndef NDEBUG
@@ -142,7 +285,7 @@ void EmitX64::EmitVerboseDebuggingOutput(RegAlloc& reg_alloc) {
         code.movaps(xword[rsp + offsetof(RegisterData, xmms) + 2 * sizeof(u64) * i], Xbyak::Xmm{i});
     }
     if (const auto offset = reg_alloc.SpillJitOffset()) {
-        code.lea(rax, ptr[code.ABI_JIT_PTR + *offset]);
+        code.lea(rax, ptr[code.JIT_STATE + *offset]);
     } else {
         code.lea(rax, ptr[rsp + sizeof(RegisterData) + ABI_SHADOW_SPACE + offsetof(StackLayout, spill)]);
     }
@@ -320,7 +463,7 @@ Xbyak::Label EmitX64::EmitCond(IR::Cond cond) {
         }
         code.nzcv_live_pos = nullptr;
     } else {
-        code.mov(eax, dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
+        code.mov(eax, dword[code.JIT_STATE + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
         code.LoadRequiredFlagsForCondFromRax(cond);
     }
 
@@ -449,15 +592,23 @@ void EmitX64::ClearCache() {
     PerfMapClear(code.GetCodeBegin(), code.getCode() + code.GetTotalCodeSize());
 }
 
-void EmitX64::InvalidateBasicBlocks(const ::Common::unordered_set<IR::LocationDescriptor>& locations) {
+std::pair<size_t, size_t> EmitX64::InvalidateBasicBlocks(const ::Common::unordered_set<IR::LocationDescriptor>& locations) {
+    if (locations.empty()) {
+        return {0, 0};
+    }
+    size_t count = 0;
+    size_t bytes = 0;
     code.EnableWriting();
     for (const auto& descriptor : locations) {
         if (auto const it = block_descriptors.find(descriptor); it != block_descriptors.end()) {
+            ++count;
+            bytes += it->second.size;
             Unpatch(descriptor);
             block_descriptors.erase(it);
         }
     }
     code.DisableWriting();
+    return {count, bytes};
 }
 
 }  // namespace Dynarmic::Backend::X64

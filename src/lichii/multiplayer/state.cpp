@@ -19,6 +19,8 @@
 #include "lichii/multiplayer/lobby.h"
 #include "lichii/multiplayer/message.h"
 #include "lichii/multiplayer/state.h"
+#include "lichii/spotlight/dialog.h"
+#include "lichii/spotlight/theme.h"
 #include "lichii/util/clickable_label.h"
 
 MultiplayerState::MultiplayerState(QWidget* parent, QStandardItemModel* game_list_model_,
@@ -74,6 +76,7 @@ void MultiplayerState::Close() {
             member->Unbind(error_callback_handle);
         }
     }
+    room_join.Close();
     if (host_room) {
         host_room->close();
     }
@@ -115,26 +118,29 @@ void MultiplayerState::SetNotificationStatus(NotificationStatus status) {
 void MultiplayerState::UpdateNotificationStatus() {
     switch (notification_status) {
     case NotificationStatus::Uninitialized:
-        status_icon->setPixmap(QIcon::fromTheme(QStringLiteral("disconnected")).pixmap(16));
+        status_icon->setPixmap(Spotlight::IconPixmap(
+            u"users", 16, Spotlight::Color::TextSecondary(), status_icon->devicePixelRatioF()));
         status_text->setText(tr("Not Connected. Click here to find a room!"));
         leave_room->setEnabled(false);
         show_room->setEnabled(false);
         break;
     case NotificationStatus::Disconnected:
-        status_icon->setPixmap(QIcon::fromTheme(QStringLiteral("disconnected")).pixmap(16));
+        status_icon->setPixmap(Spotlight::IconPixmap(
+            u"users", 16, Spotlight::Color::TextSecondary(), status_icon->devicePixelRatioF()));
         status_text->setText(tr("Not Connected"));
         leave_room->setEnabled(false);
         show_room->setEnabled(false);
         break;
     case NotificationStatus::Connected:
-        status_icon->setPixmap(QIcon::fromTheme(QStringLiteral("connected")).pixmap(16));
+        status_icon->setPixmap(Spotlight::IconPixmap(u"users", 16, Spotlight::Color::Success(),
+                                                     status_icon->devicePixelRatioF()));
         status_text->setText(tr("Connected"));
         leave_room->setEnabled(true);
         show_room->setEnabled(true);
         break;
     case NotificationStatus::Notification:
-        status_icon->setPixmap(
-            QIcon::fromTheme(QStringLiteral("connected_notification")).pixmap(16));
+        status_icon->setPixmap(Spotlight::IconPixmap(u"chat-circle", 16, Spotlight::Color::Accent(),
+                                                     status_icon->devicePixelRatioF()));
         status_text->setText(tr("New Messages Received"));
         leave_room->setEnabled(true);
         show_room->setEnabled(true);
@@ -219,29 +225,34 @@ void MultiplayerState::OnSaveConfig() {
 
 void MultiplayerState::UpdateThemedIcons() {
     if (show_notification) {
-        status_icon->setPixmap(
-            QIcon::fromTheme(QStringLiteral("connected_notification")).pixmap(16));
+        status_icon->setPixmap(Spotlight::IconPixmap(u"chat-circle", 16, Spotlight::Color::Accent(),
+                                                     status_icon->devicePixelRatioF()));
     } else if (current_state == Network::RoomMember::State::Joined ||
                current_state == Network::RoomMember::State::Moderator) {
 
-        status_icon->setPixmap(QIcon::fromTheme(QStringLiteral("connected")).pixmap(16));
+        status_icon->setPixmap(Spotlight::IconPixmap(u"users", 16, Spotlight::Color::Success(),
+                                                     status_icon->devicePixelRatioF()));
     } else {
-        status_icon->setPixmap(QIcon::fromTheme(QStringLiteral("disconnected")).pixmap(16));
+        status_icon->setPixmap(Spotlight::IconPixmap(
+            u"users", 16, Spotlight::Color::TextSecondary(), status_icon->devicePixelRatioF()));
     }
     if (client_room)
         client_room->UpdateIconDisplay();
 }
 
-static void BringWidgetToFront(QWidget* widget) {
-    widget->show();
+static void BringWidgetToFront(Spotlight::Dialog* widget) {
+    widget->ShowWithControllerFocus();
     widget->activateWindow();
     widget->raise();
 }
 
 void MultiplayerState::OnViewLobby() {
     if (lobby == nullptr) {
-        lobby = new Lobby(this, game_list_model, announce_multiplayer_session, system);
+        lobby = new Lobby(this, game_list_model, announce_multiplayer_session, system, room_join);
         connect(lobby, &Lobby::SaveConfig, this, &MultiplayerState::OnSaveConfig);
+    }
+    if (!lobby->isVisible()) {
+        lobby->PrepareForShow();
     }
     lobby->RefreshLobby();
     BringWidgetToFront(lobby);
@@ -249,14 +260,18 @@ void MultiplayerState::OnViewLobby() {
 
 void MultiplayerState::OnCreateRoom() {
     if (host_room == nullptr) {
-        host_room = new HostRoomWindow(this, game_list_model, announce_multiplayer_session, system);
+        host_room = new HostRoomWindow(this, game_list_model, announce_multiplayer_session, system,
+                                       room_join);
         connect(host_room, &HostRoomWindow::SaveConfig, this, &MultiplayerState::OnSaveConfig);
+    }
+    if (!host_room->isVisible()) {
+        host_room->PrepareForShow();
     }
     BringWidgetToFront(host_room);
 }
 
 bool MultiplayerState::OnCloseRoom() {
-    if (!NetworkMessage::WarnCloseRoom())
+    if (room_join.Busy() || !NetworkMessage::WarnCloseRoom())
         return false;
     if (auto room = Network::GetRoom().lock()) {
         // if you are in a room, leave it
@@ -295,11 +310,17 @@ void MultiplayerState::HideNotification() {
 
 void MultiplayerState::OnOpenNetworkRoom() {
     if (auto member = Network::GetRoomMember().lock()) {
+        if (room_join.Busy() && member->GetState() == Network::RoomMember::State::Joining) {
+            return;
+        }
         if (member->IsConnected()) {
             if (client_room == nullptr) {
                 client_room = new ClientRoomWindow(this);
                 connect(client_room, &ClientRoomWindow::ShowNotification, this,
                         &MultiplayerState::ShowNotification);
+            }
+            if (!client_room->isVisible()) {
+                client_room->PrepareForShow();
             }
             BringWidgetToFront(client_room);
             return;
@@ -312,9 +333,12 @@ void MultiplayerState::OnOpenNetworkRoom() {
 
 void MultiplayerState::OnDirectConnectToRoom() {
     if (direct_connect == nullptr) {
-        direct_connect = new DirectConnectWindow(system, this);
+        direct_connect = new DirectConnectWindow(system, room_join, this);
         connect(direct_connect, &DirectConnectWindow::SaveConfig, this,
                 &MultiplayerState::OnSaveConfig);
+    }
+    if (!direct_connect->isVisible()) {
+        direct_connect->PrepareForShow();
     }
     BringWidgetToFront(direct_connect);
 }

@@ -17,9 +17,8 @@
 #include "video_core/shader_cache_v2/cache.h"
 
 #include <QBuffer>
+#include <QCoreApplication>
 #include <QDesktopServices>
-#include <QFile>
-#include <QSaveFile>
 #include <QStandardPaths>
 #include <QUrl>
 
@@ -35,6 +34,14 @@
 #endif
 
 namespace QtCommon::Game {
+
+namespace {
+// lupdate and the language files have this file's tr() calls under "QtCommon::Game":
+// translate them there.
+QString tr(const char* text) {
+    return QCoreApplication::translate("QtCommon::Game", text);
+}
+} // namespace
 
 bool CreateShortcutLink(const std::filesystem::path& shortcut_path, const std::string& comment,
                         const std::filesystem::path& icon_path,
@@ -85,7 +92,7 @@ bool CreateShortcutLink(const std::filesystem::path& shortcut_path, const std::s
             return false;
         }
     }
-    if (std::filesystem::is_regular_file(icon_path)) {
+    if (!icon_path.empty() && std::filesystem::is_regular_file(icon_path)) {
         hres = ps1->SetIconLocation(icon_path.c_str(), 0);
         if (FAILED(hres)) {
             LOG_ERROR(Frontend, "Failed to set icon location");
@@ -120,7 +127,7 @@ bool CreateShortcutLink(const std::filesystem::path& shortcut_path, const std::s
     if (!comment.empty()) {
         fmt::print(shortcut_stream, "Comment={}\n", comment);
     }
-    if (std::filesystem::is_regular_file(icon_path)) {
+    if (!icon_path.empty() && std::filesystem::is_regular_file(icon_path)) {
         fmt::print(shortcut_stream, "Icon={}\n", icon_path.string());
     }
     fmt::print(shortcut_stream, "TryExec={}\n", command.string());
@@ -152,7 +159,6 @@ bool MakeShortcutIcoPath(const u64 program_id, const std::string_view game_file_
 #endif
     // Create icons directory if it doesn't exist
     if (!Common::FS::CreateDirs(out_icon_path)) {
-        out_icon_path.clear();
         return false;
     }
 
@@ -211,8 +217,8 @@ void RemoveBaseContent(u64 program_id, InstalledEntryType type) {
     const auto res =
         ContentManager::RemoveBaseContent(system->GetFileSystemController(), program_id);
     if (res) {
-        QtCommon::Frontend::Information(tr("Successfully Removed"),
-                                        tr("Successfully removed the installed base game."));
+        QtCommon::Frontend::Success(tr("Successfully Removed"),
+                                    tr("Successfully removed the installed base game."));
     } else {
         QtCommon::Frontend::Warning(
 
@@ -224,8 +230,8 @@ void RemoveBaseContent(u64 program_id, InstalledEntryType type) {
 void RemoveUpdateContent(u64 program_id, InstalledEntryType type) {
     const auto res = ContentManager::RemoveUpdate(system->GetFileSystemController(), program_id);
     if (res) {
-        QtCommon::Frontend::Information(tr("Successfully Removed"),
-                                        tr("Successfully removed the installed update."));
+        QtCommon::Frontend::Success(tr("Successfully Removed"),
+                                    tr("Successfully removed the installed update."));
     } else {
         QtCommon::Frontend::Warning(GetGameListErrorRemoving(type),
                                     tr("There is no update installed for this title."));
@@ -240,8 +246,8 @@ void RemoveAddOnContent(u64 program_id, InstalledEntryType type) {
         return;
     }
 
-    QtCommon::Frontend::Information(tr("Successfully Removed"),
-                                    tr("Successfully removed %1 installed DLC.").arg(count));
+    QtCommon::Frontend::Success(tr("Successfully Removed"),
+                                tr("Successfully removed %1 installed DLC.").arg(count));
 }
 
 // Global Content //
@@ -249,13 +255,10 @@ void RemoveAddOnContent(u64 program_id, InstalledEntryType type) {
 void RemoveTransferableShaderCache(u64 program_id, GameListRemoveTarget target) {
     const auto shader_cache_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir);
     const auto shader_cache_folder_path = shader_cache_dir / fmt::format("{:016x}", program_id);
+    LOG_INFO(Frontend, "Removing the Vulkan transferable shader cache of {:016x}", program_id);
     using VideoCommon::PipelineCacheClear;
     const auto result = [&] {
         switch (target) {
-        case GameListRemoveTarget::GlShaderCache:
-            return VideoCommon::ClearPipelineCache(shader_cache_folder_path, "opengl",
-                                                   VideoCommon::PipelineCacheMagic, {},
-                                                   VideoCommon::OpenGLPipelineCacheVersion);
         case GameListRemoveTarget::VkShaderCache: {
             const auto log = shader_cache_folder_path / VideoCommon::ShaderCacheV2::FileName;
             const bool had_log = Common::FS::Exists(log);
@@ -288,8 +291,8 @@ void RemoveTransferableShaderCache(u64 program_id, GameListRemoveTarget target) 
         return;
     }
     if (result == PipelineCacheClear::Cleared) {
-        QtCommon::Frontend::Information(tr("Successfully Removed"),
-                                        tr("Successfully removed the transferable shader cache."));
+        QtCommon::Frontend::Success(tr("Successfully Removed"),
+                                    tr("Successfully removed the transferable shader cache."));
     } else {
         QtCommon::Frontend::Warning(tr("Error Removing Transferable Shader Cache"),
                                     tr("Failed to remove the transferable shader cache."));
@@ -299,6 +302,7 @@ void RemoveTransferableShaderCache(u64 program_id, GameListRemoveTarget target) 
 void RemoveVulkanDriverPipelineCache(u64 program_id) {
     const auto shader_cache_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir);
     const auto shader_cache_folder_path = shader_cache_dir / fmt::format("{:016x}", program_id);
+    LOG_INFO(Frontend, "Removing the Vulkan driver pipeline cache of {:016x}", program_id);
     // Shader cache v2's driver blobs
     const auto binaries_file =
         shader_cache_folder_path / VideoCommon::ShaderCacheV2::DriverFileName;
@@ -328,9 +332,11 @@ void RemoveAllTransferableShaderCaches(u64 program_id) {
                                     tr("A shader cache for this title does not exist."));
         return;
     }
+    LOG_INFO(Frontend, "Removing every shader cache of {:016x}: {}", program_id,
+             Common::FS::PathToUTF8String(program_shader_cache_dir));
     if (Common::FS::RemoveDirRecursively(program_shader_cache_dir)) {
-        QtCommon::Frontend::Information(tr("Successfully Removed"),
-                                        tr("Successfully removed the transferable shader caches."));
+        QtCommon::Frontend::Success(tr("Successfully Removed"),
+                                    tr("Successfully removed the transferable shader caches."));
     } else {
         QtCommon::Frontend::Warning(
 
@@ -354,8 +360,8 @@ void RemoveCustomConfiguration(u64 program_id, const std::string& game_path) {
     }
 
     if (Common::FS::RemoveFile(custom_config_file_path)) {
-        QtCommon::Frontend::Information(tr("Successfully Removed"),
-                                        tr("Successfully removed the custom game configuration."));
+        QtCommon::Frontend::Success(tr("Successfully Removed"),
+                                    tr("Successfully removed the custom game configuration."));
     } else {
         QtCommon::Frontend::Warning(tr("Error Removing Custom Configuration"),
                                     tr("Failed to remove the custom game configuration."));
@@ -379,10 +385,12 @@ void RemoveCacheStorage(u64 program_id) {
 
 // Metadata //
 void ResetMetadata(bool show_message) {
+    ClearHomeMenuArtworkCache();
     const QString title = tr("Reset Metadata Cache");
 
     if (!Common::FS::Exists(Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) /
                             "game_list/")) {
+        UISettings::values.reset_game_list_cache_pending = true;
         if (show_message)
             QtCommon::Frontend::Warning(rootObject, title,
                                         tr("The metadata cache is already empty."));
@@ -391,7 +399,7 @@ void ResetMetadata(bool show_message) {
         if (show_message)
             QtCommon::Frontend::Information(rootObject, title,
                                             tr("The operation completed successfully."));
-        UISettings::values.is_game_list_reload_pending.exchange(true);
+        UISettings::values.reset_game_list_cache_pending = true;
     } else {
         if (show_message)
             QtCommon::Frontend::Warning(
@@ -412,12 +420,12 @@ inline constexpr bool CreateShortcutMessagesGUI(ShortcutMessages imsg, const QSt
     switch (imsg) {
     case ShortcutMessages::Fullscreen:
         buttons = Yes | No;
-        result = QtCommon::Frontend::Information(
+        result = QtCommon::Frontend::Question(
             tr("Create Shortcut"), tr("Do you want to launch the game in fullscreen?"), buttons);
         return result == Yes;
     case ShortcutMessages::Success:
-        QtCommon::Frontend::Information(
-            tr("Shortcut Created"), tr("Successfully created a shortcut to %1").arg(game_title));
+        QtCommon::Frontend::Success(tr("Shortcut Created"),
+                                    tr("Successfully created a shortcut to %1").arg(game_title));
         return false;
     case ShortcutMessages::Volatile:
         buttons = Ok | Cancel;
@@ -481,27 +489,31 @@ void CreateShortcut(const std::string& game_path, const u64 program_id,
 
     const QString qgame_title = QString::fromStdString(game_title);
 
-    // Get icon from game file
-    std::vector<u8> icon_image_file{};
-    if (control.second != nullptr) {
-        icon_image_file = control.second->ReadAllBytes();
-    } else if (loader == nullptr ||
-               loader->ReadIcon(icon_image_file) != Loader::ResultStatus::Success) {
-        LOG_WARNING(Frontend, "Could not read icon from {:s}", game_path);
+    QImage icon_data = QImage::fromData(QByteArrayView{ReadCustomArtwork(program_id)});
+    if (icon_data.isNull()) {
+        std::vector<u8> icon_image_file;
+        if (control.second != nullptr) {
+            // A package's icon entry can claim far more than its NCA holds.
+            icon_image_file = FileSys::ReadDeliveredBytes(*control.second, control.second->GetSize());
+        } else if (loader == nullptr ||
+                   loader->ReadIcon(icon_image_file) != Loader::ResultStatus::Success) {
+            LOG_WARNING(Frontend, "Could not read icon from {:s}", game_path);
+        }
+        icon_data = QImage::fromData(QByteArrayView{icon_image_file});
     }
 
-    QImage icon_data =
-        QImage::fromData(icon_image_file.data(), static_cast<int>(icon_image_file.size()));
     std::filesystem::path out_icon_path;
-    if (QtCommon::Game::MakeShortcutIcoPath(program_id, game_title, out_icon_path)) {
-        if (!SaveIconToFile(out_icon_path, icon_data)) {
+    if (!icon_data.isNull()) {
+        if (!MakeShortcutIcoPath(program_id, game_title, out_icon_path)) {
+            QtCommon::Frontend::Critical(
+                tr("Create Icon"),
+                tr("Cannot create icon file. Path \"%1\" does not exist and cannot be created.")
+                    .arg(QString::fromStdString(Common::FS::PathToUTF8String(out_icon_path))));
+            out_icon_path.clear();
+        } else if (!SaveIconToFile(out_icon_path, icon_data)) {
             LOG_ERROR(Frontend, "Could not write icon to file");
+            out_icon_path.clear();
         }
-    } else {
-        QtCommon::Frontend::Critical(
-            tr("Create Icon"),
-            tr("Cannot create icon file. Path \"%1\" does not exist and cannot be created.")
-                .arg(QString::fromStdString(out_icon_path.string())));
     }
 
 #if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
@@ -597,7 +609,8 @@ bool SaveIconToFile(const std::filesystem::path& icon_path, const QImage& image)
     };
 #pragma pack(pop)
 
-    const QImage source_image = image.convertToFormat(QImage::Format_RGB32);
+    const auto format = image.hasAlphaChannel() ? QImage::Format_ARGB32 : QImage::Format_RGB32;
+    const QImage source_image = image.convertToFormat(format);
     constexpr std::array<int, 7> scale_sizes{256, 128, 64, 48, 32, 24, 16};
     constexpr int bytes_per_pixel = 4;
 
@@ -607,7 +620,7 @@ bool SaveIconToFile(const std::filesystem::path& icon_path, const QImage& image)
         .id_count = static_cast<WORD>(scale_sizes.size()),
     };
 
-    Common::FS::IOFile icon_file(icon_path.string(), Common::FS::FileAccessMode::Write,
+    Common::FS::IOFile icon_file(icon_path, Common::FS::FileAccessMode::Write,
                                  Common::FS::FileType::BinaryFile);
     if (!icon_file.IsOpen()) {
         return false;
@@ -637,8 +650,10 @@ bool SaveIconToFile(const std::filesystem::path& icon_path, const QImage& image)
     }
 
     for (std::size_t i = 0; i < scale_sizes.size(); i++) {
-        const QImage scaled_image = source_image.scaled(
-            scale_sizes[i], scale_sizes[i], Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        const QImage scaled_image =
+            source_image.scaled(scale_sizes[i], scale_sizes[i], Qt::IgnoreAspectRatio,
+                                Qt::SmoothTransformation)
+                .convertToFormat(format);
         const BITMAPINFOHEADER info_header{
             .biSize = sizeof(BITMAPINFOHEADER),
             .biWidth = scaled_image.width(),
@@ -672,112 +687,13 @@ bool SaveIconToFile(const std::filesystem::path& icon_path, const QImage& image)
 #elif defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
     // Convert and write the icon as a PNG
     if (!image.save(QString::fromStdString(icon_path.string()))) {
-        LOG_ERROR(Frontend, "Could not write icon as PNG to file");
-    } else {
-        LOG_INFO(Frontend, "Wrote an icon to {}", icon_path.string());
+        return false;
     }
+    LOG_INFO(Frontend, "Wrote an icon to {}", icon_path.string());
     return true;
 #else
     return false;
 #endif
-}
-
-std::filesystem::path CustomArtworkPath(u64 program_id) {
-    return Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) / "artwork" /
-           fmt::format("{:016X}.png", program_id);
-}
-
-std::vector<u8> ReadCustomArtwork(u64 program_id) {
-    if (program_id == 0) {
-        return {};
-    }
-    constexpr qint64 MaxArtworkBytes = 16 * 1024 * 1024;
-    QFile file(QString::fromStdString(Common::FS::PathToUTF8String(CustomArtworkPath(program_id))));
-    if (!file.open(QIODevice::ReadOnly) || file.size() > MaxArtworkBytes) {
-        return {};
-    }
-    const QByteArray bytes = file.readAll();
-    return std::vector<u8>(bytes.begin(), bytes.end());
-}
-
-bool SaveCustomArtwork(u64 program_id, const QImage& image) {
-    if (program_id == 0 || image.isNull()) {
-        return false;
-    }
-    constexpr int MaxSide = 1024;
-    const QImage scaled =
-        std::max(image.width(), image.height()) > MaxSide
-            ? image.scaled(MaxSide, MaxSide, Qt::KeepAspectRatio, Qt::SmoothTransformation)
-            : image;
-    const auto path = CustomArtworkPath(program_id);
-    if (!Common::FS::CreateDirs(path.parent_path())) {
-        LOG_ERROR(Frontend, "Cannot create the custom artwork folder");
-        return false;
-    }
-    // Write to a temporary file and swap it in, so a failed save never leaves a broken image.
-    QSaveFile file(QString::fromStdString(Common::FS::PathToUTF8String(path)));
-    if (!file.open(QIODevice::WriteOnly) || !scaled.save(&file, "PNG") || !file.commit()) {
-        LOG_ERROR(Frontend, "Cannot write custom artwork for {:016X}", program_id);
-        return false;
-    }
-    return true;
-}
-
-// True when nothing is left at the path. A path that cannot be checked counts as still there.
-static bool RemoveCustomFile(const std::filesystem::path& path) {
-    std::error_code ec;
-    std::filesystem::remove(path, ec);
-    const bool still_there = std::filesystem::exists(path, ec);
-    return !still_there && !ec;
-}
-
-bool RemoveCustomArtwork(u64 program_id) {
-    return RemoveCustomFile(CustomArtworkPath(program_id));
-}
-
-std::filesystem::path CustomTitlePath(u64 program_id) {
-    return Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) / "names" /
-           fmt::format("{:016X}.txt", program_id);
-}
-
-// Larger name files are ignored when read, so a longer name is never saved.
-constexpr qint64 MaxCustomTitleBytes = 4096;
-
-std::string ReadCustomTitle(u64 program_id) {
-    if (program_id == 0) {
-        return {};
-    }
-    QFile file(QString::fromStdString(Common::FS::PathToUTF8String(CustomTitlePath(program_id))));
-    if (!file.open(QIODevice::ReadOnly) || file.size() > MaxCustomTitleBytes) {
-        return {};
-    }
-    return QString::fromUtf8(file.readAll()).simplified().toStdString();
-}
-
-bool SaveCustomTitle(u64 program_id, const std::string& title) {
-    if (program_id == 0) {
-        return false;
-    }
-    const QString name = QString::fromStdString(title).simplified();
-    const auto path = CustomTitlePath(program_id);
-    if (name.isEmpty()) {
-        return RemoveCustomFile(path);
-    }
-    const QByteArray bytes = name.toUtf8();
-    if (bytes.size() > MaxCustomTitleBytes) {
-        LOG_ERROR(Frontend, "The custom name for {:016X} is too long", program_id);
-        return false;
-    }
-    if (!Common::FS::CreateDirs(path.parent_path())) {
-        LOG_ERROR(Frontend, "Cannot create the custom name folder");
-        return false;
-    }
-    QSaveFile file(QString::fromStdString(Common::FS::PathToUTF8String(path)));
-    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) < 0 || !file.commit()) {
-        LOG_ERROR(Frontend, "Cannot write the custom name for {:016X}", program_id);
-        return false;
-    }
-    return true;
 }
 
 } // namespace QtCommon::Game

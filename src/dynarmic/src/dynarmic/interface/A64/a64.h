@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -21,10 +22,28 @@
 namespace Dynarmic {
 namespace A64 {
 
+/// An empty code cache for UserConfig::shared_code_cache (x64 backend only).
+/// Returns nullptr when the backend cannot safely share executable memory.
+std::shared_ptr<SharedCodeCache> MakeSharedCodeCache();
+
+#if defined(__x86_64__) || defined(_M_X64)
+struct StaticStats {
+    std::size_t planned{}, compiled{}, guest_instructions{}, native_bytes{}, executed{};
+    std::size_t jit_compiled{}, invalidations{}, cache_clears{};
+};
+#endif
+
 class Jit final {
 public:
     explicit Jit(UserConfig conf);
     ~Jit();
+
+#if defined(__x86_64__) || defined(_M_X64)
+    /// Once per mapped module, before any Jit attached to this cache starts executing.
+    StaticStats CompileStatic(std::uint64_t base, std::span<const std::uint32_t> text,
+                              std::size_t max_blocks);
+    StaticStats GetStaticStats(std::uint64_t base) const;
+#endif
 
     /**
      * Runs the emulated CPU.
@@ -87,6 +106,11 @@ public:
     std::array<std::uint64_t, 31> GetRegisters() const;
     /// Modify all general-purpose registers.
     void SetRegisters(const std::array<std::uint64_t, 31>& value);
+
+    /// Read general-purpose registers X0..X7 (SVC argument batch).
+    void GetFirstRegisters(std::span<std::uint64_t, 8> out) const;
+    /// Modify general-purpose registers X0..X7 (SVC argument batch).
+    void SetFirstRegisters(std::span<const std::uint64_t, 8> in);
 
     /// Read floating point and SIMD register.
     Vector GetVector(std::size_t index) const;

@@ -1,20 +1,40 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <utility>
+
 #include <QCloseEvent>
 #include <QMessageBox>
 
 #include "common/settings.h"
 #include "ui_configure_mouse_panning.h"
+#include "lichii/configuration/configure_input_stepper.h"
 #include "lichii/configuration/configure_mouse_panning.h"
+#include "lichii/spotlight/big_picture.h"
+#include "lichii/spotlight/theme.h"
 
-ConfigureMousePanning::ConfigureMousePanning(QWidget* parent,
-                                             InputCommon::InputSubsystem* input_subsystem_,
+ConfigureMousePanning::ConfigureMousePanning(QWidget* parent, bool mouse_enabled_,
                                              float right_stick_deadzone, float right_stick_range)
-    : QDialog(parent), input_subsystem{input_subsystem_},
+    : Spotlight::Dialog(parent), mouse_enabled{mouse_enabled_},
       ui(std::make_unique<Ui::ConfigureMousePanning>()) {
     ui->setupUi(this);
+    SetIcon(QStringLiteral("hand-pointing"), Spotlight::Color::Warning());
+    SetSubtitle(tr("Move the camera with the mouse"));
     SetConfiguration(right_stick_deadzone, right_stick_range);
     ConnectEvents();
+    if (Spotlight::IsBigPictureActive()) {
+        using ConfigurationShared::UseInputStepper;
+        UseInputStepper(ui->x_sensitivityRow, ui->x_sensitivity_label, ui->x_sensitivity,
+                        ui->x_sensitivity_value);
+        UseInputStepper(ui->y_sensitivityRow, ui->y_sensitivity_label, ui->y_sensitivity,
+                        ui->y_sensitivity_value);
+        UseInputStepper(ui->deadzone_counterweightRow, ui->deadzone_counterweight_label,
+                        ui->deadzone_counterweight, ui->deadzone_counterweight_value);
+        UseInputStepper(ui->decay_strengthRow, ui->decay_strength_label, ui->decay_strength,
+                        ui->decay_strength_value);
+        UseInputStepper(ui->min_decayRow, ui->min_decay_label, ui->min_decay, ui->min_decay_value);
+        ui->enable->setAccessibleName(ui->enableLabel->text());
+        ui->warning_label->setWordWrap(true);
+    }
 }
 
 ConfigureMousePanning::~ConfigureMousePanning() = default;
@@ -44,10 +64,11 @@ void ConfigureMousePanning::SetConfiguration(float right_stick_deadzone, float r
                 .arg(right_stick_deadzone_str, right_stick_range_str));
     }
 
-    if (Settings::values.mouse_enabled) {
+    if (mouse_enabled) {
         ui->warning_label->setText(
             tr("Emulated mouse is enabled. This is incompatible with mouse panning."));
     }
+    ui->warning_label->setVisible(!ui->warning_label->text().isEmpty());
 }
 
 void ConfigureMousePanning::SetDefaultConfiguration() {
@@ -60,6 +81,20 @@ void ConfigureMousePanning::SetDefaultConfiguration() {
 }
 
 void ConfigureMousePanning::ConnectEvents() {
+    const std::pair<QSlider*, QLabel*> sliders[] = {
+        {ui->x_sensitivity, ui->x_sensitivity_value},
+        {ui->y_sensitivity, ui->y_sensitivity_value},
+        {ui->deadzone_counterweight, ui->deadzone_counterweight_value},
+        {ui->decay_strength, ui->decay_strength_value},
+        {ui->min_decay, ui->min_decay_value},
+    };
+    for (const auto& [slider, label] : sliders) {
+        const auto show = [slider, label] {
+            label->setText(QStringLiteral("%1%").arg(slider->value()));
+        };
+        connect(slider, &QSlider::valueChanged, label, show);
+        show();
+    }
     connect(ui->default_button, &QPushButton::clicked, this,
             &ConfigureMousePanning::SetDefaultConfiguration);
     connect(ui->button_box, &QDialogButtonBox::accepted, this,
@@ -76,7 +111,7 @@ void ConfigureMousePanning::ApplyConfiguration() {
     Settings::values.mouse_panning_decay_strength = static_cast<float>(ui->decay_strength->value());
     Settings::values.mouse_panning_min_decay = static_cast<float>(ui->min_decay->value());
 
-    if (Settings::values.mouse_enabled && Settings::values.mouse_panning) {
+    if (mouse_enabled && Settings::values.mouse_panning) {
         Settings::values.mouse_panning = false;
         QMessageBox::critical(
             this, tr("Emulated mouse is enabled"),

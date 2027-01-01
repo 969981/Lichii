@@ -5,6 +5,36 @@
 
 # Enable modules to include each other's files
 include_directories(.)
+include(CheckCompilerFlag)
+
+# The headers of these bundled libraries shadow names, so they are system ones for our targets.
+# That is said here and not on the libraries, because of the order: system folders are searched
+# after the others, and there a package's folder with another Boost in it (/opt/homebrew/include)
+# could come first. A directory's own folders come before those of the libraries a target links.
+if (Boost_ADDED)
+    include_directories(SYSTEM
+        ${Boost_SOURCE_DIR}/libs/asio/include
+        ${Boost_SOURCE_DIR}/libs/heap/include
+        ${Boost_SOURCE_DIR}/libs/icl/include)
+endif()
+if (TARGET xbyak)
+    get_target_property(xbyak_imported xbyak IMPORTED)
+    if (NOT xbyak_imported)
+        get_target_property(xbyak_source_dir xbyak SOURCE_DIR)
+        include_directories(SYSTEM ${xbyak_source_dir})
+    endif()
+endif()
+
+# Extra compiler options scoped strictly to Lichii's own targets (including dynarmic) so CI can
+# apply ThinLTO, PGO, and embedded debug symbols to src/ without compiling bundled third-party
+# externals into bitcode or emitting thousands of external PGO warnings. Appended directly to
+# directory-scoped CMAKE_{C,CXX}_FLAGS rather than add_compile_options so repeated flags like
+# multiple `-mllvm <arg>` pairs are never deduplicated by CMake.
+set(LICHII_SRC_COMPILE_OPTIONS "" CACHE STRING "Extra C/C++ compile options applied only to src/ targets")
+if (LICHII_SRC_COMPILE_OPTIONS)
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${LICHII_SRC_COMPILE_OPTIONS}")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${LICHII_SRC_COMPILE_OPTIONS}")
+endif()
 
 # Dynarmic
 if ((ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64 OR ARCHITECTURE_riscv64 OR ARCHITECTURE_loongarch64) AND NOT LICHII_STATIC_ROOM)
@@ -170,9 +200,13 @@ else()
     if (NOT MSVC)
         add_compile_options(
             $<$<COMPILE_LANGUAGE:C,CXX>:-fwrapv>
-            $<$<COMPILE_LANGUAGE:C,CXX>:-pipe>
-            # Disable RTTI (C++ only)
-            $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>)
+            $<$<COMPILE_LANGUAGE:C,CXX>:-pipe>)
+        # Disable RTTI (C++ only), except on Apple: its libc++abi matches exception types by
+        # typeinfo address, and with -fno-rtti each TU gets a hidden copy of the std exception
+        # typeinfo, so catch (const std::logic_error&) misses what libc++ throws.
+        if (NOT APPLE)
+            add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>)
+        endif()
     endif()
 
     if (ENABLE_WERROR)
@@ -221,7 +255,14 @@ else()
     if (ARCHITECTURE_x86_64)
         add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mcx16>)
         if (LINUX OR FREEBSD)
-            add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mtls-dialect=gnu2>)
+            check_compiler_flag(C "-mtls-dialect=gnu2" LICHII_HAVE_MTLS_DIALECT_GNU2_C)
+            check_compiler_flag(CXX "-mtls-dialect=gnu2" LICHII_HAVE_MTLS_DIALECT_GNU2_CXX)
+            if (LICHII_HAVE_MTLS_DIALECT_GNU2_C)
+                add_compile_options($<$<COMPILE_LANGUAGE:C>:-mtls-dialect=gnu2>)
+            endif()
+            if (LICHII_HAVE_MTLS_DIALECT_GNU2_CXX)
+                add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-mtls-dialect=gnu2>)
+            endif()
         endif()
     endif()
 
@@ -282,6 +323,25 @@ else()
     endif()
 endif()
 
+set(LICHII_ENABLE_VTX_HLE OFF)
+if (ARCHITECTURE_x86_64 AND (WIN32 OR LINUX) AND NOT ANDROID)
+    set(LICHII_ENABLE_VTX_HLE ON)
+    add_compile_definitions(LICHII_ENABLE_VTX_HLE=1)
+    set(vtx_notices "${PROJECT_SOURCE_DIR}/vtx-hle/NOTICE"
+                    "${PROJECT_SOURCE_DIR}/vtx-hle/CREDITS.md"
+                    "${PROJECT_SOURCE_DIR}/vtx-hle/README.md"
+                    "${PROJECT_SOURCE_DIR}/LICENSE.txt")
+    set(vtx_notice_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/licenses/vtx-hle")
+    if (IS_MULTI_CONFIG)
+        set(vtx_notice_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/$<CONFIG>/licenses/vtx-hle")
+    endif()
+    add_custom_target(vtx_notices
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${vtx_notice_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${vtx_notices} "${vtx_notice_dir}"
+        VERBATIM)
+    install(FILES ${vtx_notices} DESTINATION share/licenses/vtx-hle)
+endif()
+
 add_subdirectory(common)
 add_subdirectory(network)
 
@@ -323,6 +383,9 @@ function(lichii_add_version_info target description file_name)
     if (LICHII_BUILD_TAG MATCHES "^build-([0-9]+)$")
         set(LICHII_VERSION_NUMBER ${CMAKE_MATCH_1})
         set(LICHII_VERSION_STRING ${LICHII_BUILD_TAG})
+    elseif (LICHII_BUILD_TAG STREQUAL "nightly")
+        set(LICHII_VERSION_NUMBER 0)
+        set(LICHII_VERSION_STRING "nightly")
     else()
         set(LICHII_VERSION_NUMBER 0)
         set(LICHII_VERSION_STRING "local build")
@@ -333,6 +396,28 @@ function(lichii_add_version_info target description file_name)
     configure_file(${PROJECT_SOURCE_DIR}/dist/version_info.rc.in ${rc} @ONLY)
     target_sources(${target} PRIVATE ${rc})
 endfunction()
+
+if (ENABLE_LSFG4)
+    get_target_property(lsfg4_source lsfg4 SOURCE_DIR)
+    get_target_property(lsfg4_notices lsfg4 LICHII_NOTICES)
+    set(lsfg4_bin "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+    get_property(multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if (multi_config)
+        string(APPEND lsfg4_bin "/$<CONFIG>")
+    endif()
+    add_custom_target(lsfg4_notices)
+    foreach(notice IN LISTS lsfg4_notices)
+        get_filename_component(subdir "${notice}" DIRECTORY)
+        set(dest "licenses/lsfg4-vk/${subdir}")
+        add_custom_command(TARGET lsfg4_notices POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${lsfg4_bin}/${dest}"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${lsfg4_source}/${notice}" "${lsfg4_bin}/${dest}"
+            VERBATIM)
+        install(FILES "${lsfg4_source}/${notice}" DESTINATION "share/${dest}")
+    endforeach()
+    add_dependencies(lsfg4 lsfg4_notices)
+endif()
 
 if (LICHII_CMD)
     add_subdirectory(lichii_cmd)

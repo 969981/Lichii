@@ -37,7 +37,8 @@ enum class PixelFormat : u32;
 
 namespace Settings {
 enum class AntiAliasing : u32;
-}
+enum class ScalingFilter : u32;
+} // namespace Settings
 
 namespace Vulkan {
 
@@ -46,6 +47,7 @@ class Device;
 class MemoryAllocator;
 struct PresentPushConstants;
 class RasterizerVulkan;
+class ScalingFilterFallback;
 class Scheduler;
 
 class Layer final {
@@ -53,24 +55,49 @@ public:
     explicit Layer(const Device& device, MemoryAllocator& memory_allocator, Scheduler& scheduler,
                    Tegra::MaxwellDeviceMemoryManager& device_memory, size_t image_count,
                    VkExtent2D output_size, VkDescriptorSetLayout layout,
-                   const PresentFilters& filters);
+                   const PresentFilters& filters, Settings::ScalingFilter scaling_filter,
+                   ScalingFilterFallback& filter_fallback);
     ~Layer();
+
+    /// True when the selected scaling filter's pipeline was refused and the layer has no upscaler.
+    [[nodiscard]] bool ScalingFilterFailed() const noexcept {
+        return scaling_filter_failed;
+    }
 
     /// Prepares layer descriptors and push constants. The layer is converted to the frame's
     /// encoding (output); an HDR frame bypasses anti-aliasing, post-processing and upscaling.
-    void ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
-                       VkDescriptorSet* out_descriptor_set, RasterizerVulkan& rasterizer,
-                       VkSampler sampler, size_t image_index,
-                       const Tegra::FramebufferConfig& framebuffer,
-                       const Layout::FramebufferLayout& layout, const HdrPresent& output);
+    /// True when FSR was left out because the picture is larger than its place in the window: draw
+    /// it with a filter that reduces.
+    [[nodiscard]] bool ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
+                                     VkDescriptorSet* out_descriptor_set,
+                                     RasterizerVulkan& rasterizer, VkSampler sampler,
+                                     size_t image_index,
+                                     const Tegra::FramebufferConfig& framebuffer,
+                                     const Layout::FramebufferLayout& layout,
+                                     const HdrPresent& output);
+
+    /// The layer's image as it is sampled for an HDR frame, for a pass that converts and scales
+    /// it in one draw: its region (left, top, right, bottom, normalized; swapped edges flip it).
+    struct DirectSource {
+        VkImage image;
+        VkImageView image_view;
+        std::array<f32, 4> region;
+    };
+    [[nodiscard]] DirectSource PrepareDirectSource(const Device& device,
+                                                   RasterizerVulkan& rasterizer,
+                                                   size_t image_index,
+                                                   const Tegra::FramebufferConfig& framebuffer);
 
 private:
     void CreateDescriptorPool(const Device& device);
     void CreateDescriptorSets(const Device& device, VkDescriptorSetLayout layout);
     void CreateStagingBuffer(const Device& device, const Tegra::FramebufferConfig& framebuffer);
     void CreateRawImages(const Device& device, const Tegra::FramebufferConfig& framebuffer);
+    void CreateRawImage(const Device& device, const Tegra::FramebufferConfig& framebuffer,
+                        size_t image_index);
 
-    void RefreshResources(const Device& device, const Tegra::FramebufferConfig& framebuffer);
+    void RefreshResources(const Device& device, const Tegra::FramebufferConfig& framebuffer,
+                          bool needs_upload);
     void SetAntiAliasPass(const Device& device);
 #ifdef HAS_RESHADE
     void SetPostProcessPass(const Device& device, bool is_applet);
@@ -99,12 +126,15 @@ private:
     std::vector<vk::ImageView> raw_image_views{};
     u32 raw_width{};
     u32 raw_height{};
+    u32 raw_stride{};
     Service::android::PixelFormat pixel_format{};
 
     Settings::AntiAliasing anti_alias_setting{};
     std::variant<std::monostate, FXAA, SMAA> anti_alias{};
     std::optional<HdrConvert> hdr_convert{};
     std::variant<std::monostate, SGSR, FSR, FSR3> sr_filter{};
+    bool scaling_filter_failed{};
+    bool reduce_logged{};
 #ifdef HAS_RESHADE
     std::optional<PostProcessChain> post_process{};
     u64 post_process_generation{};

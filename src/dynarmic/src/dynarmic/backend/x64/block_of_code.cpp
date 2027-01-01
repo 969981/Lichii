@@ -37,6 +37,7 @@
 namespace Dynarmic::Backend::X64 {
 
 const Xbyak::Reg64 BlockOfCode::ABI_JIT_PTR = HostLocToReg64(Dynarmic::Backend::X64::ABI_JIT_PTR);
+const Xbyak::RegExp BlockOfCode::JIT_STATE = ABI_JIT_PTR - JIT_STATE_BIAS;
 #ifdef _WIN32
 const Xbyak::Reg64 BlockOfCode::ABI_RETURN = HostLocToReg64(Dynarmic::Backend::X64::ABI_RETURN);
 const Xbyak::Reg64 BlockOfCode::ABI_PARAM1 = HostLocToReg64(Dynarmic::Backend::X64::ABI_PARAM1);
@@ -223,6 +224,7 @@ void BlockOfCode::ClearCache() {
     ASSERT(!in_far_code);
     SetCodePtr(code_begin);
     far_code_ptr = far_code_begin;
+    far_code_full = false;
 }
 
 void BlockOfCode::EnableFarCode([[maybe_unused]] size_t far_size) {
@@ -236,8 +238,19 @@ void BlockOfCode::EnableFarCode([[maybe_unused]] size_t far_size) {
 #endif
 }
 
+bool BlockOfCode::TryInlineFarCode(size_t reserve) {
+    ASSERT(prelude_complete && !in_far_code);
+    const u8* const current = getCurr<const u8*>();
+    if (!HasFarCode() || current >= far_code_begin || size_t(far_code_begin - current) < reserve) {
+        return false;
+    }
+    // Keep far_code_begin as the hard limit for near code. Nothing already emitted moves.
+    far_code_full = true;
+    return true;
+}
+
 void BlockOfCode::SwitchToFarCode() {
-    ASSERT(far_code_begin && !in_far_code);
+    ASSERT(HasFarCode() && !in_far_code);
     near_code_ptr = getCurr<const u8*>();
     in_far_code = true;
     SetCodePtr(far_code_ptr);
@@ -250,6 +263,17 @@ void BlockOfCode::SwitchToNearCode() {
     SetCodePtr(near_code_ptr);
 }
 
+size_t BlockOfCode::CodeBytesUsed() const {
+    ASSERT(prelude_complete);
+    const u8* const near_end = in_far_code ? near_code_ptr : getCurr<const u8*>();
+    const size_t near_bytes = near_end - static_cast<const u8*>(code_begin);
+    if (!far_code_begin) {
+        return near_bytes;
+    }
+    const u8* const far_end = in_far_code ? getCurr<const u8*>() : far_code_ptr;
+    return near_bytes + static_cast<size_t>(far_end - far_code_begin);
+}
+
 size_t BlockOfCode::SpaceRemaining() const {
     ASSERT(prelude_complete);
     const u8* current_ptr = in_far_code ? near_code_ptr : getCurr<const u8*>();
@@ -257,7 +281,7 @@ size_t BlockOfCode::SpaceRemaining() const {
     if (current_ptr >= near_end)
         return 0;
     size_t remaining = near_end - current_ptr;
-    if (far_code_begin) {
+    if (HasFarCode()) {
         const u8* const far_ptr = in_far_code ? getCurr<const u8*>() : far_code_ptr;
         remaining = far_ptr >= &top_[maxSize_] ? 0 : (std::min<size_t>)(remaining, &top_[maxSize_] - far_ptr);
     }
@@ -266,22 +290,25 @@ size_t BlockOfCode::SpaceRemaining() const {
 
 void BlockOfCode::EnsureMemoryCommitted([[maybe_unused]] size_t codesize) {
 #ifdef _WIN32
-    if (far_code_begin) {
+    if (HasFarCode()) {
         // The far region has its own commit front.
         const size_t far_begin = far_code_begin - top_;
         const size_t far_need = (in_far_code ? size_ : size_t(far_code_ptr - top_)) + codesize;
         if (far_committed_end < far_need) {
-            const size_t new_end = std::min<size_t>(maxSize_, (std::max)((std::max)(far_committed_end, far_begin) + COMMIT_STEP, far_need));
+            const size_t prev_end = (std::max)(far_committed_end, far_begin);
+            const size_t raw_end = (std::max)(prev_end + COMMIT_STEP, far_need);
+            const size_t new_end = std::min<size_t>(maxSize_, (raw_end + 4095) & ~size_t(4095));
+            const size_t delta = new_end - prev_end;
             // Wait for the commit as below.
-            for (int attempt = 0; !VirtualAlloc(top_ + far_begin, new_end - far_begin, MEM_COMMIT, PAGE_EXECUTE_READWRITE); ++attempt) {
+            for (int attempt = 0; !VirtualAlloc(top_ + prev_end, delta, MEM_COMMIT, PAGE_EXECUTE_READWRITE); ++attempt) {
                 const DWORD error = GetLastError();
                 if (attempt == 0) {
                     LOG_WARNING(Core, "Can't commit {} MiB of far JIT code space yet (error {}), retrying",
-                                (new_end - far_begin) >> 20, error);
+                                delta >> 20, error);
                 }
                 if (attempt == 100) {
                     UNREACHABLE_MSG("Can't commit {} MiB of far JIT code space, out of memory (error {})",
-                                    (new_end - far_begin) >> 20, error);
+                                    delta >> 20, error);
                 }
                 Sleep(attempt < 10 ? 10 : 100);
             }
@@ -294,7 +321,10 @@ void BlockOfCode::EnsureMemoryCommitted([[maybe_unused]] size_t codesize) {
     if (committed_size < size_ + codesize) {
         // The code space is only reserved (CodeAllocator), so everything up to the end of the next
         // emission has to be committed; in steps, as each VirtualAlloc call is a kernel call.
-        const size_t new_size = std::min<size_t>(maxSize_, (std::max)(committed_size + COMMIT_STEP, size_ + codesize));
+        const size_t prev_size = committed_size;
+        const size_t raw_size = (std::max)(prev_size + COMMIT_STEP, size_ + codesize);
+        const size_t new_size = std::min<size_t>(maxSize_, (raw_size + 4095) & ~size_t(4095));
+        const size_t delta = new_size - prev_size;
 #    ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
         constexpr DWORD protection = PAGE_READWRITE;
 #    else
@@ -303,15 +333,15 @@ void BlockOfCode::EnsureMemoryCommitted([[maybe_unused]] size_t codesize) {
         // Windows denies commits while the system is at its commit limit, including while it
         // grows the paging file. Emitting into pages that aren't committed crashes, so wait for
         // the commit, up to ~10 s.
-        for (int attempt = 0; !VirtualAlloc(top_, new_size, MEM_COMMIT, protection); ++attempt) {
+        for (int attempt = 0; !VirtualAlloc(top_ + prev_size, delta, MEM_COMMIT, protection); ++attempt) {
             const DWORD error = GetLastError();
             if (attempt == 0) {
                 LOG_WARNING(Core, "Can't commit {} MiB of JIT code space yet (error {}), retrying",
-                            new_size >> 20, error);
+                            delta >> 20, error);
             }
             if (attempt == 100) {
                 UNREACHABLE_MSG("Can't commit {} MiB of JIT code space, out of memory (error {})",
-                                new_size >> 20, error);
+                                delta >> 20, error);
             }
             Sleep(attempt < 10 ? 10 : 100);
         }
@@ -354,7 +384,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     //    that the stack is appropriately aligned for CALLs.
     ABI_PushCalleeSaveRegistersAndAdjustStack(*this, sizeof(StackLayout));
 
-    mov(ABI_JIT_PTR, ABI_PARAM1);
+    lea(ABI_JIT_PTR, ptr[ABI_PARAM1 + JIT_STATE_BIAS]);
     mov(rbx, ABI_PARAM2); // save temporarily in non-volatile register
 
     if (cb.enable_cycle_counting) {
@@ -367,7 +397,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     // r13 = fastmem pointer
     rcp(*this);
 
-    cmp(dword[ABI_JIT_PTR + jsi.offsetof_halt_reason], 0);
+    cmp(dword[JIT_STATE + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller_mxcsr_already_exited, T_NEAR);
 
     SwitchMxcsrOnEntry();
@@ -378,7 +408,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 
     ABI_PushCalleeSaveRegistersAndAdjustStack(*this, sizeof(StackLayout));
 
-    mov(ABI_JIT_PTR, ABI_PARAM1);
+    lea(ABI_JIT_PTR, ptr[ABI_PARAM1 + JIT_STATE_BIAS]);
 
     if (cb.enable_cycle_counting) {
         mov(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_to_run)], 1);
@@ -387,9 +417,9 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 
     rcp(*this);
 
-    cmp(dword[ABI_JIT_PTR + jsi.offsetof_halt_reason], 0);
+    cmp(dword[JIT_STATE + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller_mxcsr_already_exited, T_NEAR);
-    lock(); or_(dword[ABI_JIT_PTR + jsi.offsetof_halt_reason], u32(HaltReason::Step));
+    lock(); or_(dword[JIT_STATE + jsi.offsetof_halt_reason], u32(HaltReason::Step));
 
     SwitchMxcsrOnEntry();
     jmp(ABI_PARAM2);
@@ -398,7 +428,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     // every entry drops them before the StackLayout below is addressed through rsp.
     const auto reset_host_stack = [this] {
         if (cb.host_stack_base_offset) {
-            mov(rsp, qword[ABI_JIT_PTR + *cb.host_stack_base_offset]);
+            mov(rsp, qword[JIT_STATE + *cb.host_stack_base_offset]);
         }
     };
 
@@ -406,7 +436,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     return_from_run_code[0] = getCurr<const void*>();
     reset_host_stack();
 
-    cmp(dword[ABI_JIT_PTR + jsi.offsetof_halt_reason], 0);
+    cmp(dword[JIT_STATE + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller);
     if (cb.enable_cycle_counting) {
         cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
@@ -419,7 +449,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     return_from_run_code[MXCSR_ALREADY_EXITED] = getCurr<const void*>();
     reset_host_stack();
 
-    cmp(dword[ABI_JIT_PTR + jsi.offsetof_halt_reason], 0);
+    cmp(dword[JIT_STATE + jsi.offsetof_halt_reason], 0);
     jne(return_to_caller_mxcsr_already_exited);
     if (cb.enable_cycle_counting) {
         cmp(qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, cycles_remaining)], 0);
@@ -449,7 +479,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     }
 
     xor_(eax, eax);
-    xchg(dword[ABI_JIT_PTR + jsi.offsetof_halt_reason], eax);
+    xchg(dword[JIT_STATE + jsi.offsetof_halt_reason], eax);
 
     ABI_PopCalleeSaveRegistersAndAdjustStack(*this, sizeof(StackLayout));
     ret();
@@ -459,22 +489,22 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 
 void BlockOfCode::SwitchMxcsrOnEntry() {
     stmxcsr(dword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
-    ldmxcsr(dword[ABI_JIT_PTR + jsi.offsetof_guest_MXCSR]);
+    ldmxcsr(dword[JIT_STATE + jsi.offsetof_guest_MXCSR]);
 }
 
 void BlockOfCode::SwitchMxcsrOnExit() {
-    stmxcsr(dword[ABI_JIT_PTR + jsi.offsetof_guest_MXCSR]);
+    stmxcsr(dword[JIT_STATE + jsi.offsetof_guest_MXCSR]);
     ldmxcsr(dword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, save_host_MXCSR)]);
 }
 
 void BlockOfCode::EnterStandardASIMD() {
-    stmxcsr(dword[ABI_JIT_PTR + jsi.offsetof_guest_MXCSR]);
-    ldmxcsr(dword[ABI_JIT_PTR + jsi.offsetof_asimd_MXCSR]);
+    stmxcsr(dword[JIT_STATE + jsi.offsetof_guest_MXCSR]);
+    ldmxcsr(dword[JIT_STATE + jsi.offsetof_asimd_MXCSR]);
 }
 
 void BlockOfCode::LeaveStandardASIMD() {
-    stmxcsr(dword[ABI_JIT_PTR + jsi.offsetof_asimd_MXCSR]);
-    ldmxcsr(dword[ABI_JIT_PTR + jsi.offsetof_guest_MXCSR]);
+    stmxcsr(dword[JIT_STATE + jsi.offsetof_asimd_MXCSR]);
+    ldmxcsr(dword[JIT_STATE + jsi.offsetof_guest_MXCSR]);
 }
 
 void BlockOfCode::UpdateTicks() {

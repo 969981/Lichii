@@ -6,7 +6,6 @@
 #pragma once
 
 #include <memory>
-#include <QDialog>
 #include <QFutureWatcher>
 #include <QSortFilterProxyModel>
 #include <QStandardItemModel>
@@ -14,9 +13,15 @@
 #include "network/announce_multiplayer_session.h"
 #include "network/network.h"
 #include "lichii/multiplayer/validation.h"
+#include "lichii/spotlight/dialog.h"
 
 namespace Ui {
 class Lobby;
+}
+
+namespace Multiplayer {
+class RoomForm;
+class RoomJoin;
 }
 
 class LobbyModel;
@@ -30,13 +35,13 @@ class System;
  * Listing of all public games pulled from services. The lobby should be simple enough for users to
  * find the game they want to play, and join it.
  */
-class Lobby : public QDialog {
+class Lobby : public Spotlight::Dialog {
     Q_OBJECT
 
 public:
     explicit Lobby(QWidget* parent, QStandardItemModel* list,
                    std::shared_ptr<Core::AnnounceMultiplayerSession> session,
-                   Core::System& system_);
+                   Core::System& system_, Multiplayer::RoomJoin& room_join_);
     ~Lobby() override;
 
     /**
@@ -45,6 +50,7 @@ public:
      */
     void UpdateGameList(QStandardItemModel* list);
     void RetranslateUi();
+    void PrepareForShow();
 
 public slots:
     /**
@@ -93,7 +99,12 @@ private:
      */
     QString PasswordPrompt();
 
+    void UpdateRefreshIcon();
+
     std::unique_ptr<Ui::Lobby> ui;
+    std::unique_ptr<Multiplayer::RoomForm> room_form;
+    QAction* search_icon{};
+    QAction* search_inset{};
 
     QStandardItemModel* model{};
     QStandardItemModel* game_list{};
@@ -101,7 +112,7 @@ private:
 
     QFutureWatcher<AnnounceMultiplayerRoom::RoomList> room_list_watcher;
     std::weak_ptr<Core::AnnounceMultiplayerSession> announce_multiplayer_session;
-    QFutureWatcher<void>* watcher;
+    Multiplayer::RoomJoin& room_join;
     Validation validation;
     Core::System& system;
 };

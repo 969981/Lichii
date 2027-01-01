@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -11,6 +12,7 @@
 #include "common/common_funcs.h"
 #include "common/common_types.h"
 #include "common/container/unordered_map.h"
+#include "video_core/buffer_cache/texel_view_cache.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -37,12 +39,15 @@ struct MultiRangeRef {
     VkDeviceSize size{};
     bool sparse{};
     bool needs_gather{};
+    /// Its texel buffer views, valid until the next Get.
+    VideoCommon::TexelViewCache<vk::BufferView>* views{};
 };
 
 class MultiRangeBufferCache final {
 public:
     static constexpr VkDeviceSize DEFAULT_BLOCK_SIZE = 64 * 1024;
     static constexpr size_t MAX_RETIRED = 256;
+    static constexpr u64 MAX_UNUSED_FRAMES = 60;
 
     explicit MultiRangeBufferCache(const Device& device);
 
@@ -53,13 +58,20 @@ public:
                                     std::span<const MultiRangeSource> sources,
                                     VkDeviceSize total);
 
+    /// Whether the sources can be aliased in place, with no copy.
+    [[nodiscard]] bool CanBindSparse(std::span<const MultiRangeSource> sources) const;
+
     void MarkGathered(u64 key);
 
     void Invalidate(u64 key);
 
-    void DropOwner(Scheduler& scheduler, VkBuffer owner);
+    [[nodiscard]] bool DropOwner(Scheduler& scheduler, VkBuffer owner);
 
-    void TickFrame(Scheduler& scheduler);
+    /// Stamp retirements only after the current draw and earlier follower packets have recorded.
+    /// The caller uses the same completion snapshot for sources.
+    void TickFrame(Scheduler& scheduler, u64 tick, u64 completed_tick);
+
+    void Clear();
 
     VkDeviceSize block_size{DEFAULT_BLOCK_SIZE};
     bool use_sparse{};
@@ -68,25 +80,24 @@ private:
     struct Retired {
         SparseBuffer handle;
         vk::Buffer gathered;
-        u64 tick{};
+        std::optional<u64> tick{};
+        std::vector<MultiRangeSource> sparse_sources;
+        VideoCommon::TexelViewCache<vk::BufferView> views;
     };
 
     struct Entry {
         vk::Buffer gathered;
         SparseBuffer sparse_handle;
-        std::vector<VkBuffer> owners;
+        std::vector<MultiRangeSource> sources;
+        VideoCommon::TexelViewCache<vk::BufferView> views;
         VkDeviceAddress address{};
         VkDeviceSize size{};
-        u64 geometry{};
         u64 content{};
+        u64 last_used{};
         bool dirty{true};
     };
 
-    [[nodiscard]] u64 HashSources(std::span<const MultiRangeSource> sources) const;
-
     [[nodiscard]] u64 HashContent(std::span<const MultiRangeSource> sources) const;
-
-    [[nodiscard]] bool CanBindSparse(std::span<const MultiRangeSource> sources) const;
 
     [[nodiscard]] SparseBuffer CreateSparse(const Device& device, Scheduler& scheduler,
                                             std::span<const MultiRangeSource> sources,
@@ -96,12 +107,13 @@ private:
 
     void RetireEntry(Scheduler& scheduler, Entry& entry);
 
-    void DrainRetired(Scheduler& scheduler);
+    void DrainRetired(u64 completed_tick);
 
     ::Common::unordered_map<u64, Entry> entries;
     boost::container::small_vector<Retired, MAX_RETIRED> retired;
     u32 sparse_memory_type_bits{};
     VkBufferUsageFlags sparse_usage{};
+    u64 frame{};
 };
 
 } // namespace Vulkan

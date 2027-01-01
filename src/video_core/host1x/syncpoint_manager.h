@@ -9,10 +9,14 @@
 #include <list>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "common/common_types.h"
+#include "common/intrusive_list.h"
+#include "common/logging.h"
 
 namespace VideoCommon::GpuTrace {
 struct StateAccess;
@@ -29,10 +33,16 @@ public:
     static constexpr size_t NUM_MAX_SYNCPOINTS = 192;
 
     u32 GetGuestSyncpointValue(u32 id) const {
+        if (id >= NUM_MAX_SYNCPOINTS) {
+            return 0;
+        }
         return syncpoints_guest[id].load(std::memory_order_acquire);
     }
 
     u32 GetHostSyncpointValue(u32 id) const {
+        if (id >= NUM_MAX_SYNCPOINTS) {
+            return 0;
+        }
         return syncpoints_host[id].load(std::memory_order_acquire);
     }
 
@@ -47,12 +57,24 @@ public:
 
     template <typename Func>
     ActionHandle RegisterGuestAction(u32 syncpoint_id, u32 expected_value, Func&& action) {
+        if (syncpoint_id >= NUM_MAX_SYNCPOINTS) {
+            // An id outside the table can never be reached: run the action at once, as when the
+            // value was already met, so a caller waiting on it is not left hanging.
+            LOG_ERROR(HW_GPU, "Ignoring guest action on invalid syncpoint {:#x}", syncpoint_id);
+            action();
+            return {};
+        }
         return RegisterAction(syncpoints_guest[syncpoint_id], guest_action_storage[syncpoint_id],
                               expected_value, std::move(action));
     }
 
     template <typename Func>
     ActionHandle RegisterHostAction(u32 syncpoint_id, u32 expected_value, Func&& action) {
+        if (syncpoint_id >= NUM_MAX_SYNCPOINTS) {
+            LOG_ERROR(HW_GPU, "Ignoring host action on invalid syncpoint {:#x}", syncpoint_id);
+            action();
+            return {};
+        }
         return RegisterAction(syncpoints_host[syncpoint_id], host_action_storage[syncpoint_id],
                               expected_value, std::move(action));
     }
@@ -69,6 +91,9 @@ public:
     /// right away.
     using GuestMirror = std::function<void(u32 syncpoint_id, u32 value)>;
     void SetGuestMirror(GuestMirror mirror);
+    /// Registers a per-session guest syncpoint mirror (returns a non-zero token for removal).
+    [[nodiscard]] u64 AddGuestMirror(GuestMirror mirror);
+    void RemoveGuestMirror(u64 id);
 
     /// Runs func with guest increments held off, so a copy of the guest values it makes can't
     /// overwrite a newer value the mirror wrote.
@@ -84,16 +109,26 @@ public:
 
     void WaitHost(u32 syncpoint_id, u32 expected_value);
 
+    /// As WaitHost, until the value is reached or stop_token is stopped: true if it was reached.
+    bool WaitHost(u32 syncpoint_id, u32 expected_value, const std::stop_token& stop_token);
+
     bool IsReadyGuest(u32 syncpoint_id, u32 expected_value) const {
+        if (syncpoint_id >= NUM_MAX_SYNCPOINTS) {
+            // Matches the callers that guard with `id < NUM_MAX_SYNCPOINTS` and proceed.
+            return true;
+        }
         return syncpoints_guest[syncpoint_id].load(std::memory_order_acquire) >= expected_value;
     }
 
     bool IsReadyHost(u32 syncpoint_id, u32 expected_value) const {
+        if (syncpoint_id >= NUM_MAX_SYNCPOINTS) {
+            return true;
+        }
         return syncpoints_host[syncpoint_id].load(std::memory_order_acquire) >= expected_value;
     }
 
 private:
-    void Increment(std::atomic<u32>& syncpoint, std::condition_variable& wait_cv,
+    void Increment(std::atomic<u32>& syncpoint, std::condition_variable& wait_cv, u32& waiters,
                    std::list<RegisteredAction>& action_storage,
                    std::optional<u32> mirrored_id = std::nullopt);
 
@@ -103,10 +138,11 @@ private:
 
     void DeregisterAction(std::list<RegisteredAction>& action_storage, const ActionHandle& handle);
 
-    void Wait(std::atomic<u32>& syncpoint, std::condition_variable& wait_cv, u32 expected_value);
+    void Wait(std::atomic<u32>& syncpoint, std::condition_variable& wait_cv, u32& waiters,
+              u32 expected_value);
 
     /// Due actions an Increment took out of storage and runs after releasing `guard`.
-    struct DueActions {
+    struct DueActions : Common::IntrusiveListBaseNode<DueActions> {
         std::list<RegisteredAction> pending; ///< Not started yet; a cancel removes them.
         ActionHandle running{};              ///< The one being called now, 0 between calls.
         std::thread::id thread{std::this_thread::get_id()};
@@ -120,11 +156,16 @@ private:
 
     std::mutex guard;
     u64 last_action_id{};
-    GuestMirror guest_mirror;             ///< Guarded by `guard`.
-    std::vector<DueActions*> due_actions; ///< Guarded by `guard`.
+    u64 next_guest_mirror_id{1};
+    GuestMirror guest_mirror; ///< Guarded by `guard`.
+    std::vector<std::pair<u64, GuestMirror>> guest_mirrors; ///< Guarded by `guard`.
+    Common::IntrusiveListBaseTraits<DueActions>::ListType due_actions; ///< Guarded by `guard`.
     std::condition_variable wait_guest_cv;
     std::condition_variable wait_host_cv;
     std::condition_variable action_done_cv;
+    u32 wait_guest_waiters{};  ///< Guarded by `guard`.
+    u32 wait_host_waiters{};   ///< Guarded by `guard`.
+    u32 action_done_waiters{}; ///< Guarded by `guard`.
 };
 
 } // namespace Host1x
