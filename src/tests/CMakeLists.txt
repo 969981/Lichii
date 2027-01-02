@@ -63,8 +63,10 @@ add_executable(tests
     video_core/wait_stall.cpp
     video_core/present_recovery.cpp
     video_core/present_submitted.cpp
+    video_core/refused_submit.cpp
     core/mii_database.cpp
     core/mii_model.cpp
+    core/ng_word.cpp
     core/news_msgpack.cpp
     core/mii_ver3_tables.cpp
     core/address_space.cpp
@@ -85,6 +87,7 @@ add_executable(tests
     core/guest_memory_commit.cpp
     core/kernel_core_threads.cpp
     core/kernel_finish_termination.cpp
+    core/kernel_memory_trace.cpp
     core/debugger_connection.cpp
     core/kernel_starved_worker.cpp
     core/ldn_ssid.cpp
@@ -390,6 +393,7 @@ add_executable(tests
     video_core/vk_staging_buffer_entries.cpp
     video_core/vk_staging_buffer_pool.cpp
     video_core/vk_compute_buffer_copy.cpp
+    video_core/vk_pipeline_replaced.cpp
     video_core/vk_mesh_buffers.cpp
     video_core/vk_msaa_alias_copy.cpp
     video_core/vk_msaa_storage_usage.cpp

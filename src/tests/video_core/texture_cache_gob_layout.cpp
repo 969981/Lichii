@@ -2,19 +2,22 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
 #include <functional>
+#include <future>
 #include <latch>
 #include <limits>
 #include <memory>
 #include <new>
 #include <stdexcept>
 #include <optional>
+#include <semaphore>
 #include <set>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -43,7 +46,6 @@
 #include "video_core/texture_cache/descriptor_table.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/textures/decoders.h"
-#include "video_core/textures/workers.h"
 
 namespace {
 
@@ -770,8 +772,13 @@ struct TextureCacheTestAccess {
         return cache.channel_state->image_views.contains(tic);
     }
     template <class C>
-    static auto& ImageTable(C& cache) {
-        return cache.channel_state->graphics_image_table;
+    static size_t CachedDescriptors(const C& cache) {
+        return cache.channel_state->image_views.size();
+    }
+    template <class C>
+    static auto& ImageTable(C& cache, bool compute = false) {
+        return compute ? cache.channel_state->compute_image_table
+                       : cache.channel_state->graphics_image_table;
     }
     template <class C>
     static auto& SamplerTable(C& cache) {
@@ -844,25 +851,22 @@ struct TextureCacheTestAccess {
     static void BlockDecoder(C& cache, std::latch& release) {
         cache.texture_decode_worker.QueueWork([&release] { release.wait(); });
     }
-    /// Returns once the decode's row jobs run.
+    /// Returns once a job for `decode` runs. It ends only when the cache's destructor waits for it.
     template <class C>
-    static void StartDecode(C& cache, ImageId id, const ImageInfo& info, size_t out_size) {
-        const BufferImageCopy copy{
-            .buffer_row_length = info.size.width,
-            .buffer_image_height = info.size.height,
-            .image_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1},
-            .image_extent = info.size,
-        };
-        auto decode = std::make_unique<AsyncDecodeContext>();
-        decode->image_id = id;
-        auto* const context = decode.get();
+    static void HoldDecode(C& cache, std::unique_ptr<AsyncDecodeContext> decode,
+                           std::atomic<bool>& done) {
+        auto& worker = cache.texture_decode_worker;
+        std::promise<void> started;
+        auto running = started.get_future();
         cache.async_decodes.push_back(std::move(decode));
-        cache.ScheduleAsyncDecode(context, out_size, {copy}, info,
-                                  std::vector<u8>(CalculateGuestSizeInBytes(info)));
-        while (Tegra::Texture::GetThreadWorkers().WaitForRequestsFor(std::chrono::nanoseconds{0})) {
-            REQUIRE_FALSE(context->complete);
-            std::this_thread::yield();
-        }
+        worker.QueueWork([started = std::move(started), stop = worker.StopToken(), &done]() mutable {
+            started.set_value();
+            std::binary_semaphore stopping{0};
+            std::stop_callback release{stop, [&stopping] { stopping.release(); }};
+            stopping.acquire();
+            done = true;
+        });
+        running.wait();
     }
     template <class C>
     static void WaitForDecodes(C& cache) {
@@ -1982,26 +1986,29 @@ TEST_CASE("Async texture allocation failure retires without uploading",
     CHECK(True(Access::Image(cache, id).flags & ImageFlagBits::CpuModified) == retry);
 }
 
-// Freed with the cache, the buffer of this size went back to the system at once, and the row jobs
-// still compressing into it crashed.
+namespace {
+/// Notes whether its job was done when it was freed.
+struct WatchedDecode final : VideoCommon::AsyncDecodeContext {
+    WatchedDecode(const std::atomic<bool>& job_done_, std::optional<bool>& done_when_freed_)
+        : job_done{job_done_}, done_when_freed{done_when_freed_} {}
+    ~WatchedDecode() override {
+        done_when_freed = job_done.load();
+    }
+    const std::atomic<bool>& job_done;
+    std::optional<bool>& done_when_freed;
+};
+} // namespace
+
+// Freed before its job was done, the decode's buffer was still being written to.
 TEST_CASE("Destroying the texture cache waits for the decode that is running",
           "[video_core][texture_cache][async_decode_teardown]") {
-    Settings::SetAstcRecompressionOverride(Settings::AstcRecompression::Bc3);
-    SCOPE_EXIT {
-        Settings::SetAstcRecompressionOverride(std::nullopt);
-    };
+    std::atomic<bool> job_done{false};
+    std::optional<bool> done_when_freed;
     Fixture f;
-    auto info = MakeInfo();
-    info.format = VideoCore::Surface::PixelFormat::ASTC_2D_4X4_UNORM;
-    info.size = {4, 4, 1};
-    const auto id = Access::Insert(*f.cache, info, 0x100000, 0x10000);
-    info.size = {4096, 4096, 1};
-    const size_t out_size = VideoCommon::CalculateConvertedSizeBytes(info);
-    REQUIRE(out_size == 4096 * 4096);
-    Access::StartDecode(*f.cache, id, info, out_size);
+    Access::HoldDecode(*f.cache, std::make_unique<WatchedDecode>(job_done, done_when_freed),
+                       job_done);
     f.cache.reset();
-    // Every row job is done: none is left to use what the cache owned.
-    CHECK(Tegra::Texture::GetThreadWorkers().WaitForRequestsFor(std::chrono::nanoseconds{0}));
+    CHECK(done_when_freed == true);
 }
 
 TEST_CASE("A plain texture array uploads only the layers that are dirty",
@@ -4935,6 +4942,194 @@ TEST_CASE("A texture memo never keeps a view still waiting for its bytes",
         cache.MemoizeTextures(memo, reads, views, sampler_ids);
         CHECK_FALSE(memo.valid);
     }
+}
+
+namespace {
+Tegra::Texture::TICEntry MakeTextureBuffer(GPUVAddr address, u32 texels) {
+    using namespace Tegra::Texture;
+    TICEntry tic{};
+    tic.format.Assign(TextureFormat::R32);
+    tic.r_type.Assign(ComponentType::UINT);
+    tic.g_type.Assign(ComponentType::UINT);
+    tic.b_type.Assign(ComponentType::UINT);
+    tic.a_type.Assign(ComponentType::UINT);
+    tic.address_low = static_cast<u32>(address);
+    tic.header_version.Assign(TICHeaderVersion::OneDBuffer);
+    tic.texture_type.Assign(TextureType::Texture1DBuffer);
+    tic.buffer_low_width_minus_one.Assign(texels - 1);
+    return tic;
+}
+} // namespace
+
+TEST_CASE("Texture buffers streamed through new addresses don't keep their old views",
+          "[video_core][texture_cache][buffer_views]") {
+    using VideoCommon::ImageViewInOut;
+    constexpr u32 frames = 4096;
+    constexpr u32 views_per_frame = 16;
+    // One header rewritten for every view, or a pool that is walked through.
+    const u32 headers = GENERATE(1u, 512u);
+    const bool compute = GENERATE(false, true);
+    CAPTURE(headers, compute);
+    Fixture f;
+    auto& cache = *f.cache;
+    Access::ImageTable(cache, compute).Refresh(0x100000, 1023);
+    const auto write = [&](u32 index, const Tegra::Texture::TICEntry& tic) {
+        std::memcpy(f.bytes + index * sizeof(tic), &tic, sizeof(tic));
+    };
+    const auto read = [&](u32 index) {
+        std::array views{ImageViewInOut{.index = index}};
+        cache.FillImageViews(views, compute, false);
+        REQUIRE(views[0].id != VideoCommon::NULL_IMAGE_VIEW_ID);
+        return views[0].id;
+    };
+    // Every frame reads this one.
+    constexpr u32 steady = 1000;
+    write(steady, MakeTextureBuffer(0x10f000, 4));
+    const auto steady_id = read(steady);
+
+    u32 made = 0;
+    size_t most = 0;
+    for (u32 frame = 0; frame < frames; ++frame) {
+        for (u32 i = 0; i < views_per_frame; ++i, ++made) {
+            const GPUVAddr address = 0x108000 + (made % 0x1000) * 4;
+            const u32 index = made % headers;
+            write(index, MakeTextureBuffer(address, 1 + made / 0x1000));
+            const auto& view = cache.GetImageView(read(index));
+            REQUIRE(view.IsBuffer());
+            REQUIRE(view.gpu_addr == address);
+            REQUIRE(view.size.width == 1 + made / 0x1000);
+        }
+        REQUIRE(read(steady) == steady_id);
+        most = (std::max)(most, Access::CachedDescriptors(cache));
+        cache.TickFrame();
+    }
+    CHECK(most < 18000);
+
+    // A header that still names a view dropped since gets that view again.
+    for (u32 index = 0; index < headers; ++index) {
+        const u32 last = made - headers + index;
+        const auto& view = cache.GetImageView(read(last % headers));
+        CHECK(view.gpu_addr == 0x108000 + (last % 0x1000) * 4);
+    }
+}
+
+TEST_CASE("Texture buffer views that the game keeps reading stay, however many there are",
+          "[video_core][texture_cache][buffer_views]") {
+    using VideoCommon::ImageViewInOut;
+    constexpr u32 count = 40000;
+    constexpr GPUVAddr pool = 0x800000;
+    // All of them every frame, or a part that comes back after 20 frames.
+    const u32 period = GENERATE(1u, 20u);
+    const u32 part = count / period;
+    CAPTURE(period);
+    Fixture f{0x200000};
+    auto& cache = *f.cache;
+    f.memory->Map(pool, 0x10000, 0x200000, Tegra::PTEKind::PITCH, true);
+    Access::ImageTable(cache).Refresh(pool, count - 1);
+    for (u32 i = 0; i < count; ++i) {
+        const auto tic = MakeTextureBuffer(pool + 0x180000 + i * 4, 4);
+        std::memcpy(f.bytes + i * sizeof(tic), &tic, sizeof(tic));
+    }
+    std::vector<ImageViewInOut> views(count);
+    for (u32 i = 0; i < count; ++i) {
+        views[i].index = i;
+    }
+    cache.FillImageViews(views, false, false);
+    const auto first = views;
+    for (u32 frame = 0; frame < 100; ++frame) {
+        cache.TickFrame();
+        cache.FillImageViews(std::span{views}.subspan((frame % period) * part, part), false, false);
+    }
+    CHECK(std::ranges::equal(views, first, {}, &ImageViewInOut::id, &ImageViewInOut::id));
+}
+
+TEST_CASE("A frame that ends inside a draw leaves the texture buffer views alone",
+          "[video_core][texture_cache][buffer_views]") {
+    using VideoCommon::ImageViewInOut;
+    constexpr u32 count = 20000;
+    constexpr GPUVAddr pool = 0x800000;
+    Fixture f{0x200000};
+    auto& cache = *f.cache;
+    f.memory->Map(pool, 0x10000, 0x200000, Tegra::PTEKind::PITCH, true);
+    Access::ImageTable(cache).Refresh(pool, count - 1);
+    std::vector<ImageViewInOut> views(count);
+    for (u32 i = 0; i < count; ++i) {
+        const auto tic = MakeTextureBuffer(pool + 0x180000 + i * 4, 4);
+        std::memcpy(f.bytes + i * sizeof(tic), &tic, sizeof(tic));
+        views[i].index = i;
+    }
+    const auto end_frame = [&] {
+        std::scoped_lock lock{cache.mutex};
+        cache.TickFrame();
+    };
+    {
+        std::scoped_lock draw{cache.mutex};
+        // Too few for a sweep, until they are idle and the rest comes.
+        const auto first = std::span{views}.first(16000);
+        cache.FillImageViews(first, false, false);
+        for (u32 frame = 0; frame < 40; ++frame) {
+            end_frame();
+        }
+        cache.FillImageViews(std::span{views}.subspan(first.size()), false, false);
+        end_frame();
+        CHECK(Access::CachedDescriptors(cache) == count);
+        CHECK(std::ranges::all_of(views, [&](const ImageViewInOut& view) {
+            return cache.TryGetImageView(view.id) != nullptr;
+        }));
+    }
+    end_frame();
+    CHECK(Access::CachedDescriptors(cache) < count);
+}
+
+TEST_CASE("A texture memo doesn't take a new texture buffer view for the one it kept",
+          "[video_core][texture_cache][buffer_views][texture_memo]") {
+    using VideoCommon::ImageViewInOut;
+    Fixture f;
+    auto& cache = *f.cache;
+    auto& images = Access::ImageTable(cache);
+    auto& samplers = Access::SamplerTable(cache);
+    images.Refresh(0x100000, 127);
+    samplers.Refresh(0x101000, 4);
+    const auto write = [&](const Tegra::Texture::TICEntry& tic) {
+        std::memcpy(f.bytes, &tic, sizeof(tic));
+    };
+    std::array views{ImageViewInOut{.index = 0}};
+    const auto read = [&] {
+        cache.FillImageViews(views, false, false);
+        return views[0].id;
+    };
+    const auto kept_header = MakeTextureBuffer(0x108000, 4);
+    write(kept_header);
+    const auto kept = read();
+    samplers.PrepareRead(*f.memory);
+    REQUIRE(samplers.Read(*f.memory, 0).second);
+    const std::array reads{VideoCommon::TextureHandleRead{.address = 0x102000, .raw = 0}};
+    const std::array addresses{GPUVAddr{0x102000}};
+    const std::array sampler_ids{VideoCommon::NULL_SAMPLER_ID};
+    VideoCommon::SampledTextureMemo memo;
+    cache.MemoizeTextures(memo, reads, views, sampler_ids);
+    REQUIRE(memo.valid);
+    REQUIRE(cache.TextureMemoStillHolds(memo, addresses));
+
+    // Enough others for a sweep, then new views until one has the freed id.
+    u32 made = 0;
+    const auto next = [&] {
+        ++made;
+        write(MakeTextureBuffer(0x109000 + (made % 0x400) * 4, 1 + made / 0x400));
+        return read();
+    };
+    while (Access::HasCachedView(cache, kept_header)) {
+        REQUIRE(made < 32768);
+        next();
+        cache.TickFrame();
+    }
+    const u32 swept = made;
+    while (next() != kept) {
+        REQUIRE(made < swept + 4096);
+    }
+    write(kept_header);
+    CHECK_FALSE(cache.TextureMemoStillHolds(memo, addresses));
+    CHECK(cache.GetImageView(read()).gpu_addr == 0x108000);
 }
 
 TEST_CASE("A render target's guest bytes are all pixels only without tiling padding",
